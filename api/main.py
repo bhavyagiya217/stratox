@@ -4,17 +4,37 @@ from pathlib import Path
 from typing import Literal
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from google import genai
 from google.genai import errors as genai_errors
 from google.genai import types
 from pydantic import BaseModel, Field, ValidationError, field_validator
+from slowapi import Limiter
+from slowapi.errors import RateLimitExceeded
+from slowapi.util import get_remote_address
+
+try:
+    from api.engine import anchor_cloud_pricing, scan_security_rules
+except ImportError:
+    from engine import anchor_cloud_pricing, scan_security_rules
 
 load_dotenv(dotenv_path=Path(__file__).resolve().parent / ".env")
 
 logger = logging.getLogger("stratox")
+limiter = Limiter(key_func=get_remote_address)
 app = FastAPI()
+app.state.limiter = limiter
+
+
+@app.exception_handler(RateLimitExceeded)
+async def rate_limit_handler(request: Request, exc: RateLimitExceeded) -> JSONResponse:
+    return JSONResponse(
+        status_code=429,
+        content={"detail": "Rate limit exceeded. Maximum 10 requests per minute."},
+    )
+
 
 app.add_middleware(
     CORSMiddleware,
@@ -134,8 +154,9 @@ async def health_check():
 
 
 @app.post("/analyze-infrastructure")
-def analyze_infra(request: CloudRequest):
-    mode = request.analysis_mode
+@limiter.limit("10/minute")
+def analyze_infra(request: Request, payload: CloudRequest):
+    mode = payload.analysis_mode
 
     if mode == "iac_scan":
         system_instruction = "You are a Shift-Left FinOps Architect. Analyze Terraform/CloudFormation code BEFORE deployment. Identify overprovisioned resources, predict monthly costs, and output the optimized code."
@@ -155,10 +176,26 @@ def analyze_infra(request: CloudRequest):
 
     structured_instruction = (
         f"{system_instruction} "
+        "Incorporate any [Deterministic Security Pre-Scan Findings] and anchor cost estimates to any "
+        "[Verified Reference Cloud Pricing Anchors] appended to the prompt. "
         "Return structured JSON with realistic monthly USD estimates for `initial_cost`, `optimized_cost`, and `total_savings` "
         "(where `total_savings = max(0.0, initial_cost - optimized_cost)`), along with the full markdown report in `analysis_output`. "
         "Never include formatting meta-commentary in `analysis_output`."
     )
+
+    security_findings = scan_security_rules(payload.prompt)
+    pricing_anchors = anchor_cloud_pricing(payload.prompt)
+    context_sections: list[str] = []
+    if security_findings:
+        findings_block = "\n".join(f"- {item}" for item in security_findings)
+        context_sections.append(f"[Deterministic Security Pre-Scan Findings]\n{findings_block}")
+    if pricing_anchors:
+        pricing_block = "\n".join(f"- {item}" for item in pricing_anchors)
+        context_sections.append(f"[Verified Reference Cloud Pricing Anchors]\n{pricing_block}")
+
+    enriched_prompt = payload.prompt
+    if context_sections:
+        enriched_prompt = f"{payload.prompt}\n\n" + "\n\n".join(context_sections)
 
     config = types.GenerateContentConfig(
         system_instruction=structured_instruction,
@@ -183,7 +220,7 @@ def analyze_infra(request: CloudRequest):
         try:
             response = client.models.generate_content(
                 model=model_name,
-                contents=request.prompt,
+                contents=enriched_prompt,
                 config=config,
             )
             parsed = parse_gemini_result(response)

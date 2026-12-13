@@ -1,48 +1,40 @@
-﻿# Stratox — Capstone FinOps Audit & Compliance Matrix
+﻿# Stratox — Engineering Architecture & Verification Matrix
 
-## 1. Capstone Problem Statement
-Cloud overspending and unmonitored infrastructure sprawl remain the leading sources of operational inefficiency in modern enterprise engineering teams. Stratox was architected as an autonomous Cloud Financial Operations (FinOps) and Shift-Left Security engine to tackle:
+## 1. System Overview
+Stratox combines deterministic static pre-checks with structured LLM synthesis to help engineers review cloud architectures, Terraform/CloudFormation snippets, resource lists, multi-cloud tradeoffs, and security rules pre-deployment.
 
-- **IaC Blindspots:** Engineers pushing overprovisioned Terraform code without cost awareness.
-- **Zombie Resource Proliferation:** Orphaned EBS volumes, unattached Elastic IPs, and idle NAT gateways generating silent recurring charges.
-- **Multi-Cloud Price Discrepancies:** Inability to benchmark workload costs across AWS, GCP, and Azure.
-- **Security Misconfigurations:** Permissive IAM privileges and public-facing security groups (0.0.0.0/0).
+Rather than claiming direct cloud-account telemetry ingestion or neural Mixture-of-Experts gating, the backend runs a lightweight deterministic pre-scanner (`api/engine.py`) and grounds Google Gemini structured JSON outputs (`FinOpsAnalysis`) with reference pricing anchors and explicit validation invariants.
 
 ---
 
-## 2. FinOps Audit Pillars
+## 2. Implemented Analysis Modes & Deterministic Pre-Checks
 
-| Pillar | Mode | Target | Benchmark |
+| Mode | Identifier | Deterministic Context Added (`api/engine.py`) | Output Contract |
 |:---|:---|:---|:---|
-| Cloud Architecture | `design` | EKS/GKE Multi-AZ topology | HA resiliency, auto-scaling |
-| Shift-Left IaC Scanner | `iac_scan` | Terraform, CloudFormation | 20–45% cost reduction |
-| Zombie Resource Hunter | `zombie_hunter` | Unattached EBS, idle EIPs | 100% waste reclamation |
-| Multi-Cloud Arbitrage | `multi_cloud` | AWS vs GCP vs Azure | 10–30% arbitrage savings |
-| DevSecOps Guardrails | `security` | IAM, 0.0.0.0/0, public S3 | Zero critical CVEs |
+| Cloud Architecture | `design` | Security rules + SKU pricing anchors matched in prompt | Structured JSON + Markdown report |
+| Shift-Left IaC Scanner | `iac_scan` | Open CIDR, SSH/RDP, public S3, RDS flags, EC2/EBS rates | Structured JSON + Markdown report |
+| Zombie Resource Hunter | `zombie_hunter` | `gp2` EBS (`$0.10/GB-mo`), idle EIP (`$3.65/mo`), NAT GW anchors | Structured JSON + CLI cleanup commands |
+| Multi-Cloud Compare | `multi_cloud` | EKS/GKE/AKS control plane & compute reference rates | Structured JSON + Markdown comparison |
+| DevSecOps Check | `security` | Regex findings (`0.0.0.0/0`, `22`/`3389`, `AKIA...`, S3/RDS) | Structured JSON + remediation steps |
 
 ---
 
-## 3. MoE AI Routing Audit
-Stratox implements a circuit-breaker failover to maintain 100% platform uptime:
+## 3. Reliability, Security & Resilience Controls
 
-- **Primary Node:** `gemini-3.8-flash` — deep architectural reasoning.
-- **Failover Node:** `gemini-3.5-flash-lite` — activated on 503 congestion.
-- **Transition Latency:** Sub-500ms, zero state loss.
-
----
-
-## 4. Sample Telemetry Verification
-[IaC Scan Audit] Initial Cost: $3,850.00/mo Optimized Cost: $2,310.00/mo Savings: $1,540.00/mo (40% reduction)
-
-[Zombie Hunter Audit] Scanned Region: us-east-1 Orphaned EBS: 4 volumes (2TB) Idle EIPs: 3 addresses (45 days inactive) Waste Recovered: $840.00/mo → $0.00/mo (100%)
+- **Model Fallback Chain (`api/main.py`):** Tries `gemini-3.5-flash-lite` first, then `gemini-3.1-flash-lite`, `gemini-4-hydrogen`, and `gemini-4-argon` with a strict `20,000 ms` per-model HTTP timeout and `attempts=1` (no hidden SDK retry amplification).
+- **Scoped Retries:** Fails fast on non-transient `400` / auth errors; retries only on `408`/`429`/`503`/`504`, timeout exceptions, or malformed/leaked/short (`< 80` char) responses. Raises HTTP `503` if all nodes fail.
+- **Rate Limiting:** `slowapi` enforces `10/minute` per client IP on `POST /analyze-infrastructure`, returning HTTP `429` JSON.
+- **Input & Math Validation:** `CloudRequest` strips whitespace, enforces `5 <= len(prompt) <= 4000`, validates `analysis_mode` via `Literal`, clamps `0 <= optimized_cost <= initial_cost`, and computes `total_savings = round(max(0.0, initial_cost - optimized_cost), 2)`.
+- **Frontend Safeguards (`app/page.tsx`):** Disables empty/whitespace submissions, enforces `60s` `AbortController` timeouts, renders explicit HTTP/network errors in a `role="alert"` banner, and formats Markdown/GFM tables via `react-markdown` + `remark-gfm`.
 
 ---
 
-## 5. Capstone Sign-Off
+## 4. Automated Verification Suite
 
-| Check | Result |
-|:---|:---:|
-| Architecture Validation | PASS |
-| Failover SLA (100% uptime) | PASS |
-| Security Guardrail Coverage | PASS |
-| Before/After Telemetry Parity | PASS |
+- **Backend Unit Tests (`tests/test_api.py`):**
+  - `GET /` healthcheck returns `200` `{"status": "ok"}`.
+  - Invalid inputs (whitespace, `< 5` chars, invalid `analysis_mode`) return `422`.
+  - `parse_gemini_result` cost clamping and savings math invariants.
+  - `scan_security_rules` detection of `0.0.0.0/0` and `public-read`.
+  - `anchor_cloud_pricing` matching of `m5.2xlarge` and `gp2` EBS rates.
+- **Frontend Checks:** `npm run lint` (`eslint-config-next`) and `npm run build` (`next build`).

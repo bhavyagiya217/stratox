@@ -1,5 +1,6 @@
 import logging
 import os
+import time
 from pathlib import Path
 from typing import Literal
 
@@ -16,9 +17,9 @@ from slowapi.errors import RateLimitExceeded
 from slowapi.util import get_remote_address
 
 try:
-    from api.engine import anchor_cloud_pricing, scan_security_rules
+    from api.engine import anchor_cloud_pricing, parse_terraform_hcl, scan_security_rules
 except ImportError:
-    from engine import anchor_cloud_pricing, scan_security_rules
+    from engine import anchor_cloud_pricing, parse_terraform_hcl, scan_security_rules
 
 load_dotenv(dotenv_path=Path(__file__).resolve().parent / ".env")
 
@@ -156,6 +157,7 @@ async def health_check():
 @app.post("/analyze-infrastructure")
 @limiter.limit("10/minute")
 def analyze_infra(request: Request, payload: CloudRequest):
+    start_time = time.perf_counter()
     mode = payload.analysis_mode
 
     if mode == "iac_scan":
@@ -183,8 +185,11 @@ def analyze_infra(request: Request, payload: CloudRequest):
         "Never include formatting meta-commentary in `analysis_output`."
     )
 
-    security_findings = scan_security_rules(payload.prompt)
-    pricing_anchors = anchor_cloud_pricing(payload.prompt)
+    hcl_data = parse_terraform_hcl(payload.prompt)
+    security_findings = scan_security_rules(payload.prompt, hcl_data=hcl_data)
+    pricing_anchors = anchor_cloud_pricing(payload.prompt, hcl_data=hcl_data)
+    deterministic_hits = len(security_findings) + len(pricing_anchors)
+
     context_sections: list[str] = []
     if security_findings:
         findings_block = "\n".join(f"- {item}" for item in security_findings)
@@ -224,6 +229,7 @@ def analyze_infra(request: Request, payload: CloudRequest):
                 config=config,
             )
             parsed = parse_gemini_result(response)
+            latency_ms = int(round((time.perf_counter() - start_time) * 1000))
             return {
                 "pillar_addressed": f"{agent_name} (Failover Node)" if is_failover else agent_name,
                 "model_used": model_name,
@@ -233,6 +239,8 @@ def analyze_infra(request: Request, payload: CloudRequest):
                 "savings": parsed.total_savings,
                 "total_savings": parsed.total_savings,
                 "status": "Success (Failover)" if is_failover else "Success",
+                "latency_ms": latency_ms,
+                "deterministic_hits": deterministic_hits,
             }
         except Exception as exc:
             logger.warning("Model %s failed (%s)", model_name, exc)

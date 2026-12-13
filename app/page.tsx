@@ -1,15 +1,18 @@
 "use client";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import {
   Terminal, Code2, Layers,
   Activity, DollarSign, ArrowRight,
   CheckCircle2, Cloud, Globe, ShieldAlert,
-  Building, CreditCard, Download, Copy, Check, AlertCircle
+  Building, CreditCard, Download, Copy, Check, AlertCircle,
+  History, Trash2
 } from "lucide-react";
 
 const BACKEND_URL = process.env.NEXT_PUBLIC_API_URL || "https://stratox.onrender.com";
+const STORAGE_KEY = "stratox_scan_history_v1";
+const MAX_HISTORY_ITEMS = 10;
 
 type AnalysisMode = "design" | "iac_scan" | "zombie_hunter" | "multi_cloud" | "security";
 
@@ -22,6 +25,34 @@ interface AnalysisResult {
   savings: number;
   total_savings: number;
   status: string;
+  latency_ms?: number;
+  deterministic_hits?: number;
+}
+
+interface ScanHistoryEntry {
+  id: string;
+  timestamp: string;
+  mode: AnalysisMode;
+  prompt: string;
+  promptSnippet: string;
+  savings: number;
+  model_used: string;
+  latency_ms?: number;
+  deterministic_hits?: number;
+  result: AnalysisResult;
+}
+
+const MODE_LABELS: Record<AnalysisMode, string> = {
+  design: "Architecture",
+  iac_scan: "IaC Scan",
+  zombie_hunter: "Zombies",
+  multi_cloud: "Multi-Cloud",
+  security: "Security",
+};
+
+function formatLatency(ms?: number): string {
+  if (typeof ms !== "number" || Number.isNaN(ms) || ms < 0) return "—";
+  return ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${ms}ms`;
 }
 
 export default function StratoxCommandCenter() {
@@ -31,8 +62,43 @@ export default function StratoxCommandCenter() {
   const [error, setError] = useState<string | null>(null);
   const [totalMonitoredSpend, setTotalMonitoredSpend] = useState(0);
   const [totalSavings, setTotalSavings] = useState(0);
+  const [history, setHistory] = useState<ScanHistoryEntry[]>([]);
   const [loading, setLoading] = useState(false);
   const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    try {
+      const raw = window.localStorage.getItem(STORAGE_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed?.history)) {
+        setHistory(parsed.history.slice(0, MAX_HISTORY_ITEMS));
+      }
+      if (typeof parsed?.totalMonitoredSpend === "number") {
+        setTotalMonitoredSpend(parsed.totalMonitoredSpend);
+      }
+      if (typeof parsed?.totalSavings === "number") {
+        setTotalSavings(parsed.totalSavings);
+      }
+    } catch {
+      // Ignore corrupted localStorage payloads cleanly.
+    }
+  }, []);
+
+  const persistState = (nextHistory: ScanHistoryEntry[], nextSpend: number, nextSavings: number) => {
+    try {
+      window.localStorage.setItem(
+        STORAGE_KEY,
+        JSON.stringify({
+          history: nextHistory,
+          totalMonitoredSpend: nextSpend,
+          totalSavings: nextSavings,
+        })
+      );
+    } catch {
+      // Ignore storage quota / private-browsing write errors.
+    }
+  };
 
   const handleModeChange = (mode: AnalysisMode) => {
     setAnalysisMode(mode);
@@ -90,15 +156,38 @@ export default function StratoxCommandCenter() {
 
       const parsedInitial = Number(data.initial_cost ?? 0);
       const parsedSavings = Number(data.total_savings ?? data.savings ?? 0);
-      setResult({
+      const normalizedResult: AnalysisResult = {
         ...data,
         initial_cost: parsedInitial,
         optimized_cost: Number(data.optimized_cost ?? 0),
         total_savings: parsedSavings,
         savings: parsedSavings,
-      });
-      setTotalMonitoredSpend(prev => prev + parsedInitial);
-      setTotalSavings(prev => prev + parsedSavings);
+        latency_ms: typeof data.latency_ms === "number" ? data.latency_ms : undefined,
+        deterministic_hits: typeof data.deterministic_hits === "number" ? data.deterministic_hits : undefined,
+      };
+
+      const nextSpend = totalMonitoredSpend + parsedInitial;
+      const nextSavings = totalSavings + parsedSavings;
+      const snippet = trimmedPrompt.length > 72 ? `${trimmedPrompt.slice(0, 72)}...` : trimmedPrompt;
+      const entry: ScanHistoryEntry = {
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        timestamp: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+        mode: analysisMode,
+        prompt: trimmedPrompt,
+        promptSnippet: snippet,
+        savings: parsedSavings,
+        model_used: normalizedResult.model_used || "Primary Node",
+        latency_ms: normalizedResult.latency_ms,
+        deterministic_hits: normalizedResult.deterministic_hits,
+        result: normalizedResult,
+      };
+      const nextHistory = [entry, ...history].slice(0, MAX_HISTORY_ITEMS);
+
+      setResult(normalizedResult);
+      setTotalMonitoredSpend(nextSpend);
+      setTotalSavings(nextSavings);
+      setHistory(nextHistory);
+      persistState(nextHistory, nextSpend, nextSavings);
     } catch (err: unknown) {
       if (err instanceof Error && err.name === "AbortError") {
         setError("Analysis timed out after 60 seconds. Please shorten your prompt or try again.");
@@ -110,6 +199,24 @@ export default function StratoxCommandCenter() {
     } finally {
       clearTimeout(timeoutId);
       setLoading(false);
+    }
+  };
+
+  const handleLoadHistory = (item: ScanHistoryEntry) => {
+    setAnalysisMode(item.mode);
+    setPrompt(item.prompt);
+    setResult(item.result);
+    setError(null);
+  };
+
+  const handleClearHistory = () => {
+    setHistory([]);
+    setTotalMonitoredSpend(0);
+    setTotalSavings(0);
+    try {
+      window.localStorage.removeItem(STORAGE_KEY);
+    } catch {
+      // Ignore storage errors.
     }
   };
 
@@ -200,6 +307,12 @@ export default function StratoxCommandCenter() {
                 <Activity className="w-3.5 h-3.5 text-amber-500"/>
                 {result ? (result.model_used || (result.status?.includes("Failover") ? "HA Pool" : "Primary Node")) : "Standby"}
               </p>
+              {result && (result.latency_ms !== undefined || result.deterministic_hits !== undefined) && (
+                <p className="text-[11px] font-mono text-[#71717a] mt-1">
+                  {formatLatency(result.latency_ms)} · {result.deterministic_hits ?? 0}{" "}
+                  {result.deterministic_hits === 1 ? "hit" : "hits"}
+                </p>
+              )}
             </div>
           </div>
         </div>
@@ -325,6 +438,52 @@ export default function StratoxCommandCenter() {
               </ReactMarkdown>
             </div>
           </div>
+        )}
+
+        {history.length > 0 && (
+          <section className="border border-[#27272a] bg-[#18181b] rounded-xl overflow-hidden shadow-sm">
+            <div className="bg-[#0e0e11]/50 px-5 py-3 border-b border-[#27272a] flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <History className="w-4 h-4 text-amber-500" />
+                <span className="text-[13px] font-semibold text-[#ededed]">Recent Scans</span>
+                <span className="text-[11px] font-mono text-[#71717a] bg-[#0e0e11] border border-[#27272a] px-2 py-0.5 rounded-full">
+                  {history.length}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={handleClearHistory}
+                className="flex items-center gap-1.5 text-[12px] text-[#71717a] hover:text-red-300 transition-colors px-2.5 py-1 rounded-md hover:bg-[#27272a]/50"
+              >
+                <Trash2 className="w-3.5 h-3.5" /> Clear History
+              </button>
+            </div>
+            <div className="divide-y divide-[#27272a]">
+              {history.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => handleLoadHistory(item)}
+                  className="w-full text-left px-5 py-3 hover:bg-[#0e0e11]/60 transition-colors flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <span className="text-[11px] font-mono uppercase tracking-wide px-2 py-0.5 rounded bg-[#0e0e11] border border-[#27272a] text-amber-400 shrink-0">
+                      {MODE_LABELS[item.mode] ?? item.mode}
+                    </span>
+                    <span className="text-[13px] text-[#d4d4d8] truncate font-mono">
+                      {item.promptSnippet}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-3 text-[11px] font-mono text-[#71717a] shrink-0">
+                    <span>{item.model_used}</span>
+                    {item.latency_ms !== undefined && <span>{formatLatency(item.latency_ms)}</span>}
+                    <span className="text-emerald-400">Saved ${Number(item.savings ?? 0).toFixed(2)}</span>
+                    <span>{item.timestamp}</span>
+                  </div>
+                </button>
+              ))}
+            </div>
+          </section>
         )}
       </main>
     </div>

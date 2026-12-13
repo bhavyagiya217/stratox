@@ -1,12 +1,19 @@
+import logging
 import os
-from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
-from dotenv import load_dotenv
-from google import genai
-from google.genai import types
+from pathlib import Path
+from typing import Literal
 
-load_dotenv()
+from dotenv import load_dotenv
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from google import genai
+from google.genai import errors as genai_errors
+from google.genai import types
+from pydantic import BaseModel, Field, ValidationError, field_validator
+
+load_dotenv(dotenv_path=Path(__file__).resolve().parent / ".env")
+
+logger = logging.getLogger("stratox")
 app = FastAPI()
 
 app.add_middleware(
@@ -21,11 +28,46 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
+_client: genai.Client | None = None
+
+
+PER_MODEL_TIMEOUT_MS = 20_000
+
+
+def get_genai_client() -> genai.Client:
+    """Lazily construct the Gemini client after .env loading."""
+    global _client
+    if _client is None:
+        api_key = os.getenv("GEMINI_API_KEY", "").strip()
+        if not api_key or api_key == "your_gemini_api_key_here":
+            raise HTTPException(
+                status_code=503,
+                detail="AI analysis service temporarily unavailable.",
+            )
+        _client = genai.Client(
+            api_key=api_key,
+            http_options=types.HttpOptions(
+                timeout=PER_MODEL_TIMEOUT_MS,
+                retry_options=types.HttpRetryOptions(attempts=1),
+            ),
+        )
+    return _client
+
+
+AnalysisMode = Literal["design", "iac_scan", "zombie_hunter", "multi_cloud", "security"]
+
 
 class CloudRequest(BaseModel):
-    prompt: str
-    analysis_mode: str = "design"
+    prompt: str = Field(..., min_length=5, max_length=4000)
+    analysis_mode: AnalysisMode = "design"
+
+    @field_validator("prompt", mode="before")
+    @classmethod
+    def strip_prompt(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip()
+        return value
+
 
 class FinOpsAnalysis(BaseModel):
     analysis_output: str = Field(
@@ -41,26 +83,58 @@ class FinOpsAnalysis(BaseModel):
         description="Estimated monthly USD savings achieved (initial_cost - optimized_cost, >= 0.0)."
     )
 
+
+LEAK_PHRASES = (
+    "output only raw json",
+    "do not include extra text outside json",
+    "do not output extra text",
+    "no... wait!",
+    "no...wait!",
+    "let's output only",
+)
+
+
 def parse_gemini_result(resp) -> FinOpsAnalysis:
-    parsed = resp.parsed if getattr(resp, "parsed", None) is not None else FinOpsAnalysis.model_validate_json(resp.text)
+    raw_parsed = getattr(resp, "parsed", None)
+    if raw_parsed is not None:
+        parsed = raw_parsed
+    else:
+        raw_text = (getattr(resp, "text", None) or "").strip()
+        if not raw_text:
+            raise ValueError("Empty response from model.")
+        parsed = FinOpsAnalysis.model_validate_json(raw_text)
+
+    output_text = (parsed.analysis_output or "").strip()
+    lower_output = output_text.lower()
+    if len(output_text) < 80 or any(phrase in lower_output for phrase in LEAK_PHRASES):
+        raise ValueError("Model returned empty or leaked formatting output.")
+
     initial = round(max(0.0, float(parsed.initial_cost)), 2)
-    optimized = round(max(0.0, float(parsed.optimized_cost)), 2)
-    savings = round(max(0.0, float(parsed.total_savings)), 2)
-    if savings == 0.0 and initial > optimized:
-        savings = round(initial - optimized, 2)
+    optimized = round(min(initial, max(0.0, float(parsed.optimized_cost))), 2)
+    savings = round(max(0.0, initial - optimized), 2)
     return FinOpsAnalysis(
-        analysis_output=parsed.analysis_output,
+        analysis_output=output_text,
         initial_cost=initial,
         optimized_cost=optimized,
         total_savings=savings,
     )
 
+
+def _is_retryable_error(exc: Exception) -> bool:
+    if isinstance(exc, (ValueError, ValidationError, TimeoutError)):
+        return True
+    if isinstance(exc, genai_errors.APIError):
+        return exc.code in (408, 429, 503, 504)
+    return any("timeout" in cls.__name__.lower() for cls in type(exc).__mro__) or "timeout" in str(exc).lower()
+
+
 @app.get("/")
 async def health_check():
-    return {"status": "Stratox API is live", "version": "1.0.0"}
+    return {"status": "ok"}
+
 
 @app.post("/analyze-infrastructure")
-async def analyze_infra(request: CloudRequest):
+def analyze_infra(request: CloudRequest):
     mode = request.analysis_mode
 
     if mode == "iac_scan":
@@ -82,24 +156,29 @@ async def analyze_infra(request: CloudRequest):
     structured_instruction = (
         f"{system_instruction} "
         "Return structured JSON with realistic monthly USD estimates for `initial_cost`, `optimized_cost`, and `total_savings` "
-        "(where `total_savings = max(0.0, initial_cost - optimized_cost)`), along with the full markdown report in `analysis_output`."
+        "(where `total_savings = max(0.0, initial_cost - optimized_cost)`), along with the full markdown report in `analysis_output`. "
+        "Never include formatting meta-commentary in `analysis_output`."
     )
 
     config = types.GenerateContentConfig(
         system_instruction=structured_instruction,
         response_mime_type="application/json",
         response_schema=FinOpsAnalysis,
+        http_options=types.HttpOptions(
+            timeout=PER_MODEL_TIMEOUT_MS,
+            retry_options=types.HttpRetryOptions(attempts=1),
+        ),
     )
 
-    # Multi-tier try-except fallback chain for 503 UNAVAILABLE / high demand resilience
+    client = get_genai_client()
+
     model_chain = [
-        ("gemini-4-hydrogen", False),
-        ("gemini-4-argon", True),
-        ("gemini-3.5-flash-lite", True),
+        ("gemini-3.5-flash-lite", False),
         ("gemini-3.1-flash-lite", True),
+        ("gemini-4-hydrogen", True),
+        ("gemini-4-argon", True),
     ]
 
-    last_error = None
     for model_name, is_failover in model_chain:
         try:
             response = client.models.generate_content(
@@ -110,6 +189,7 @@ async def analyze_infra(request: CloudRequest):
             parsed = parse_gemini_result(response)
             return {
                 "pillar_addressed": f"{agent_name} (Failover Node)" if is_failover else agent_name,
+                "model_used": model_name,
                 "analysis_output": parsed.analysis_output,
                 "initial_cost": parsed.initial_cost,
                 "optimized_cost": parsed.optimized_cost,
@@ -117,16 +197,12 @@ async def analyze_infra(request: CloudRequest):
                 "total_savings": parsed.total_savings,
                 "status": "Success (Failover)" if is_failover else "Success",
             }
-        except Exception as e:
-            print(f"Model {model_name} failed/congested ({e}). Retrying next fallback model.")
-            last_error = e
+        except Exception as exc:
+            logger.warning("Model %s failed (%s)", model_name, exc)
+            if not _is_retryable_error(exc):
+                break
 
-    return {
-        "pillar_addressed": "System Offline",
-        "analysis_output": str(last_error),
-        "initial_cost": 0.0,
-        "optimized_cost": 0.0,
-        "savings": 0.0,
-        "total_savings": 0.0,
-        "status": "Failed",
-    }
+    raise HTTPException(
+        status_code=503,
+        detail="AI analysis service temporarily unavailable.",
+    )

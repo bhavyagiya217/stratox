@@ -1,50 +1,116 @@
 "use client";
 import { useState } from "react";
-import { 
-  Terminal, Code2, Layers, 
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
+import {
+  Terminal, Code2, Layers,
   Activity, DollarSign, ArrowRight,
-  CheckCircle2, Cloud, Globe, ShieldAlert, 
-  Building, CreditCard, Download, Copy, Check
+  CheckCircle2, Cloud, Globe, ShieldAlert,
+  Building, CreditCard, Download, Copy, Check, AlertCircle
 } from "lucide-react";
 
-const BACKEND_URL = "https://stratox.onrender.com";
+const BACKEND_URL = process.env.NEXT_PUBLIC_API_URL || "https://stratox.onrender.com";
+
+type AnalysisMode = "design" | "iac_scan" | "zombie_hunter" | "multi_cloud" | "security";
+
+interface AnalysisResult {
+  pillar_addressed: string;
+  model_used?: string;
+  analysis_output: string;
+  initial_cost: number;
+  optimized_cost: number;
+  savings: number;
+  total_savings: number;
+  status: string;
+}
 
 export default function StratoxCommandCenter() {
   const [prompt, setPrompt] = useState("");
-  const [analysisMode, setAnalysisMode] = useState("design"); 
-  const [result, setResult] = useState<any>(null);
+  const [analysisMode, setAnalysisMode] = useState<AnalysisMode>("design");
+  const [result, setResult] = useState<AnalysisResult | null>(null);
+  const [error, setError] = useState<string | null>(null);
   const [totalMonitoredSpend, setTotalMonitoredSpend] = useState(0);
   const [totalSavings, setTotalSavings] = useState(0);
   const [loading, setLoading] = useState(false);
   const [copied, setCopied] = useState(false);
 
+  const handleModeChange = (mode: AnalysisMode) => {
+    setAnalysisMode(mode);
+    setError(null);
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!prompt) return;
-    setLoading(true);
-    setResult(null); 
-    try {
-        const res = await fetch(`${BACKEND_URL}/analyze-infrastructure`, {
-          method: "POST", 
-          headers: { "Content-Type": "application/json" }, 
-          body: JSON.stringify({ prompt, analysis_mode: analysisMode }),
-        });
-        const data = await res.json();
-        const parsedInitial = Number(data.initial_cost ?? 0);
-        const parsedSavings = Number(data.total_savings ?? data.savings ?? 0);
-        setResult({
-          ...data,
-          initial_cost: parsedInitial,
-          optimized_cost: Number(data.optimized_cost ?? 0),
-          total_savings: parsedSavings,
-          savings: parsedSavings,
-        });
-        setTotalMonitoredSpend(prev => prev + parsedInitial);
-        setTotalSavings(prev => prev + parsedSavings);
-    } catch (err) {
-        console.error(err);
+    const trimmedPrompt = prompt.trim();
+    if (!trimmedPrompt || loading) return;
+
+    if (trimmedPrompt.length < 5) {
+      setError("Prompt must be at least 5 characters.");
+      return;
     }
-    setLoading(false);
+    if (trimmedPrompt.length > 4000) {
+      setError("Prompt must not exceed 4000 characters.");
+      return;
+    }
+
+    setLoading(true);
+    setResult(null);
+    setError(null);
+
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 60000);
+
+    try {
+      const res = await fetch(`${BACKEND_URL}/analyze-infrastructure`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ prompt: trimmedPrompt, analysis_mode: analysisMode }),
+        signal: controller.signal,
+      });
+
+      if (!res.ok) {
+        let detail = `Request failed with status ${res.status}.`;
+        try {
+          const errBody = await res.json();
+          if (typeof errBody?.detail === "string") {
+            detail = errBody.detail;
+          } else if (Array.isArray(errBody?.detail) && errBody.detail[0]?.msg) {
+            detail = String(errBody.detail[0].msg);
+          }
+        } catch {
+          // Preserve HTTP status fallback if response is not JSON.
+        }
+        throw new Error(detail);
+      }
+
+      const data = await res.json();
+      if (data?.status === "Failed") {
+        throw new Error("AI analysis service temporarily unavailable.");
+      }
+
+      const parsedInitial = Number(data.initial_cost ?? 0);
+      const parsedSavings = Number(data.total_savings ?? data.savings ?? 0);
+      setResult({
+        ...data,
+        initial_cost: parsedInitial,
+        optimized_cost: Number(data.optimized_cost ?? 0),
+        total_savings: parsedSavings,
+        savings: parsedSavings,
+      });
+      setTotalMonitoredSpend(prev => prev + parsedInitial);
+      setTotalSavings(prev => prev + parsedSavings);
+    } catch (err: unknown) {
+      if (err instanceof Error && err.name === "AbortError") {
+        setError("Analysis timed out after 60 seconds. Please shorten your prompt or try again.");
+      } else if (err instanceof Error) {
+        setError(err.message || "Unable to complete infrastructure analysis.");
+      } else {
+        setError("Unable to complete infrastructure analysis.");
+      }
+    } finally {
+      clearTimeout(timeoutId);
+      setLoading(false);
+    }
   };
 
   const getPlaceholder = () => {
@@ -66,7 +132,7 @@ export default function StratoxCommandCenter() {
     if (!result) return;
     const dateStr = new Date().toISOString().split('T')[0];
     const runSavings = Number(result.total_savings ?? result.savings ?? 0);
-    const reportContent = `# Stratox FinOps Intelligence Report\n\n**Analysis Mode:** ${analysisMode.toUpperCase()}\n**Timestamp:** ${new Date().toLocaleString()}\n**Routing Node:** ${result.pillar_addressed}\n\n### FinOps Telemetry\n- **Initial Projected Cost:** $${Number(result.initial_cost ?? 0).toFixed(2)}/mo\n- **Optimized Cost:** $${Number(result.optimized_cost ?? 0).toFixed(2)}/mo\n- **Total Savings Realized:** $${runSavings.toFixed(2)}/mo\n\n---\n\n## Architecture & Remediation Details\n\n${result.analysis_output}`;
+    const reportContent = `# Stratox FinOps Intelligence Report\n\n**Analysis Mode:** ${analysisMode.toUpperCase()}\n**Timestamp:** ${new Date().toLocaleString()}\n**Routing Node:** ${result.pillar_addressed}\n**Model Used:** ${result.model_used || "Unknown"}\n\n### FinOps Telemetry\n- **Initial Projected Cost:** $${Number(result.initial_cost ?? 0).toFixed(2)}/mo\n- **Optimized Cost:** $${Number(result.optimized_cost ?? 0).toFixed(2)}/mo\n- **Total Savings Realized:** $${runSavings.toFixed(2)}/mo\n\n---\n\n## Architecture & Remediation Details\n\n${result.analysis_output}`;
     const blob = new Blob([reportContent], { type: "text/markdown" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
@@ -82,7 +148,7 @@ export default function StratoxCommandCenter() {
 
   return (
     <div className="min-h-screen bg-[#0e0e11] text-[#a1a1aa] font-sans selection:bg-amber-500/20">
-      
+
       <header className="h-16 border-b border-[#27272a] bg-[#0e0e11]/80 backdrop-blur-md flex items-center justify-between px-8 sticky top-0 z-50">
         <div className="flex items-center gap-3">
           <div className="bg-[#18181b] p-1.5 rounded-md border border-[#27272a] shadow-sm">
@@ -94,7 +160,7 @@ export default function StratoxCommandCenter() {
             <div className="w-1.5 h-1.5 rounded-full bg-amber-500 animate-pulse"></div> FinOps Engine Live
           </span>
         </div>
-        <div className="flex items-center gap-3 cursor-pointer hover:bg-[#18181b] px-3 py-1.5 rounded-lg transition-colors border border-transparent hover:border-[#27272a]">
+        <div className="flex items-center gap-3 px-3 py-1.5 rounded-lg border border-transparent">
           <div className="text-right hidden md:block">
             <p className="text-[13px] font-medium text-[#ededed]">Production Org</p>
             <p className="text-[11px] text-[#71717a]">Admin Workspace</p>
@@ -132,7 +198,7 @@ export default function StratoxCommandCenter() {
               <p className="text-[11px] text-[#71717a] uppercase tracking-widest font-semibold mb-1.5">Routing Node</p>
               <p className="text-[14px] font-medium text-[#ededed] flex items-center gap-2">
                 <Activity className="w-3.5 h-3.5 text-amber-500"/>
-                {result ? (result.status?.includes("Failover") ? "HA Pool (3.5)" : "Gemini 4") : "Standby"}
+                {result ? (result.model_used || (result.status?.includes("Failover") ? "HA Pool" : "Primary Node")) : "Standby"}
               </p>
             </div>
           </div>
@@ -140,34 +206,34 @@ export default function StratoxCommandCenter() {
 
         <div className="border border-[#27272a] bg-[#18181b] rounded-xl shadow-sm overflow-hidden">
           <div className="flex border-b border-[#27272a] bg-[#0e0e11]/50 px-2 pt-2 gap-2 overflow-x-auto custom-scrollbar">
-            <button onClick={() => setAnalysisMode("design")} className={`flex shrink-0 items-center gap-2 px-4 py-2.5 text-[13px] font-medium transition-all rounded-t-lg ${analysisMode === "design" ? "text-[#ededed] bg-[#18181b] border-t border-l border-r border-[#27272a]" : "text-[#71717a] hover:text-[#a1a1aa] border-t border-l border-r border-transparent"}`}>
+            <button type="button" onClick={() => handleModeChange("design")} className={`flex shrink-0 items-center gap-2 px-4 py-2.5 text-[13px] font-medium transition-all rounded-t-lg ${analysisMode === "design" ? "text-[#ededed] bg-[#18181b] border-t border-l border-r border-[#27272a]" : "text-[#71717a] hover:text-[#a1a1aa] border-t border-l border-r border-transparent"}`}>
               <Layers className="w-4 h-4"/> Architecture
             </button>
-            <button onClick={() => setAnalysisMode("iac_scan")} className={`flex shrink-0 items-center gap-2 px-4 py-2.5 text-[13px] font-medium transition-all rounded-t-lg ${analysisMode === "iac_scan" ? "text-[#ededed] bg-[#18181b] border-t border-l border-r border-[#27272a]" : "text-[#71717a] hover:text-[#a1a1aa] border-t border-l border-r border-transparent"}`}>
+            <button type="button" onClick={() => handleModeChange("iac_scan")} className={`flex shrink-0 items-center gap-2 px-4 py-2.5 text-[13px] font-medium transition-all rounded-t-lg ${analysisMode === "iac_scan" ? "text-[#ededed] bg-[#18181b] border-t border-l border-r border-[#27272a]" : "text-[#71717a] hover:text-[#a1a1aa] border-t border-l border-r border-transparent"}`}>
               <Code2 className="w-4 h-4"/> IaC Scan
             </button>
-            <button onClick={() => setAnalysisMode("zombie_hunter")} className={`flex shrink-0 items-center gap-2 px-4 py-2.5 text-[13px] font-medium transition-all rounded-t-lg ${analysisMode === "zombie_hunter" ? "text-[#ededed] bg-[#18181b] border-t border-l border-r border-[#27272a]" : "text-[#71717a] hover:text-[#a1a1aa] border-t border-l border-r border-transparent"}`}>
+            <button type="button" onClick={() => handleModeChange("zombie_hunter")} className={`flex shrink-0 items-center gap-2 px-4 py-2.5 text-[13px] font-medium transition-all rounded-t-lg ${analysisMode === "zombie_hunter" ? "text-[#ededed] bg-[#18181b] border-t border-l border-r border-[#27272a]" : "text-[#71717a] hover:text-[#a1a1aa] border-t border-l border-r border-transparent"}`}>
               <Terminal className="w-4 h-4"/> Zombies
             </button>
-            <button onClick={() => setAnalysisMode("multi_cloud")} className={`flex shrink-0 items-center gap-2 px-4 py-2.5 text-[13px] font-medium transition-all rounded-t-lg ${analysisMode === "multi_cloud" ? "text-[#ededed] bg-[#18181b] border-t border-l border-r border-[#27272a]" : "text-[#71717a] hover:text-[#a1a1aa] border-t border-l border-r border-transparent"}`}>
+            <button type="button" onClick={() => handleModeChange("multi_cloud")} className={`flex shrink-0 items-center gap-2 px-4 py-2.5 text-[13px] font-medium transition-all rounded-t-lg ${analysisMode === "multi_cloud" ? "text-[#ededed] bg-[#18181b] border-t border-l border-r border-[#27272a]" : "text-[#71717a] hover:text-[#a1a1aa] border-t border-l border-r border-transparent"}`}>
               <Globe className="w-4 h-4"/> Multi-Cloud Compare
             </button>
-            <button onClick={() => setAnalysisMode("security")} className={`flex shrink-0 items-center gap-2 px-4 py-2.5 text-[13px] font-medium transition-all rounded-t-lg ${analysisMode === "security" ? "text-[#ededed] bg-[#18181b] border-t border-l border-r border-transparent" : "text-[#71717a] hover:text-[#a1a1aa] border-t border-l border-r border-transparent"}`}>
+            <button type="button" onClick={() => handleModeChange("security")} className={`flex shrink-0 items-center gap-2 px-4 py-2.5 text-[13px] font-medium transition-all rounded-t-lg ${analysisMode === "security" ? "text-[#ededed] bg-[#18181b] border-t border-l border-r border-[#27272a]" : "text-[#71717a] hover:text-[#a1a1aa] border-t border-l border-r border-transparent"}`}>
               <ShieldAlert className="w-4 h-4"/> Security Check
             </button>
           </div>
 
           <form onSubmit={handleSubmit} className="p-5">
-            <textarea 
-                value={prompt} 
-                onChange={(e) => setPrompt(e.target.value)} 
-                className="w-full h-36 bg-[#0e0e11] border border-[#27272a] rounded-lg px-4 py-3 text-[#ededed] focus:border-amber-500/50 focus:ring-1 focus:ring-amber-500/50 focus:outline-none resize-none font-mono text-[13px] placeholder:text-[#52525b] leading-relaxed transition-all shadow-inner" 
-                placeholder={getPlaceholder()} 
+            <textarea
+                value={prompt}
+                onChange={(e) => setPrompt(e.target.value)}
+                className="w-full h-36 bg-[#0e0e11] border border-[#27272a] rounded-lg px-4 py-3 text-[#ededed] focus:border-amber-500/50 focus:ring-1 focus:ring-amber-500/50 focus:outline-none resize-none font-mono text-[13px] placeholder:text-[#52525b] leading-relaxed transition-all shadow-inner"
+                placeholder={getPlaceholder()}
             />
             <div className="flex justify-end mt-5">
-              <button 
-                  type="submit" 
-                  disabled={loading || !prompt} 
+              <button
+                  type="submit"
+                  disabled={loading || !prompt.trim()}
                   className="bg-[#ededed] hover:bg-white text-[#0e0e11] px-6 py-2.5 rounded-lg font-semibold text-[13px] disabled:opacity-50 transition-colors flex items-center gap-2 shadow-sm"
               >
                   {loading ? (
@@ -179,6 +245,16 @@ export default function StratoxCommandCenter() {
             </div>
           </form>
         </div>
+
+        {error && !loading && (
+          <div role="alert" className="border border-red-500/40 bg-red-950/30 rounded-xl px-5 py-4 flex items-start gap-3 text-red-200 shadow-sm">
+            <AlertCircle className="w-5 h-5 text-red-400 shrink-0 mt-0.5" />
+            <div>
+              <p className="text-[13px] font-semibold text-red-300">Analysis Failed</p>
+              <p className="text-[13px] text-red-200/90 mt-1">{error}</p>
+            </div>
+          </div>
+        )}
 
         {result && !loading && (
           <div className="border border-[#27272a] bg-[#18181b] rounded-xl overflow-hidden shadow-sm animate-in fade-in duration-500">
@@ -205,19 +281,48 @@ export default function StratoxCommandCenter() {
                     </>
                   )}
                 </div>
-                <button onClick={handleCopy} className="p-1.5 text-[#71717a] hover:text-[#ededed] bg-[#18181b] hover:bg-[#27272a] border border-[#27272a] rounded-md transition-colors flex items-center gap-1.5">
+                <button type="button" aria-label="Copy analysis output" onClick={handleCopy} className="p-1.5 text-[#71717a] hover:text-[#ededed] bg-[#18181b] hover:bg-[#27272a] border border-[#27272a] rounded-md transition-colors flex items-center gap-1.5">
                   {copied ? <Check className="w-4 h-4 text-emerald-500" /> : <Copy className="w-4 h-4" />}
                   {copied && <span className="text-[11px] font-medium text-emerald-500">Copied!</span>}
                 </button>
-                <button onClick={handleDownload} className="flex items-center gap-1.5 px-3 py-1.5 text-[12px] font-medium text-[#ededed] bg-[#27272a] hover:bg-[#3f3f46] rounded-md transition-colors">
+                <button type="button" onClick={handleDownload} className="flex items-center gap-1.5 px-3 py-1.5 text-[12px] font-medium text-[#ededed] bg-[#27272a] hover:bg-[#3f3f46] rounded-md transition-colors">
                   <Download className="w-3.5 h-3.5" /> Export
                 </button>
               </div>
             </div>
-            <div className="p-6 md:p-8 overflow-x-auto">
-              <pre className="font-sans text-[14.5px] text-[#d4d4d8] leading-relaxed whitespace-pre-wrap">
+            <div className="p-6 md:p-8 overflow-x-auto text-[14.5px] text-[#d4d4d8] leading-relaxed space-y-4">
+              <ReactMarkdown
+                remarkPlugins={[remarkGfm]}
+                components={{
+                  h1: ({ children }) => <h1 className="text-xl font-semibold text-[#ededed] mt-5 mb-2 border-b border-[#27272a] pb-2">{children}</h1>,
+                  h2: ({ children }) => <h2 className="text-lg font-semibold text-[#ededed] mt-5 mb-2">{children}</h2>,
+                  h3: ({ children }) => <h3 className="text-base font-semibold text-[#ededed] mt-4 mb-1.5">{children}</h3>,
+                  p: ({ children }) => <p className="text-[#d4d4d8] leading-relaxed my-2.5">{children}</p>,
+                  strong: ({ children }) => <strong className="font-semibold text-[#ededed]">{children}</strong>,
+                  ul: ({ children }) => <ul className="list-disc pl-5 space-y-1.5 my-2.5">{children}</ul>,
+                  ol: ({ children }) => <ol className="list-decimal pl-5 space-y-1.5 my-2.5">{children}</ol>,
+                  li: ({ children }) => <li className="text-[#d4d4d8]">{children}</li>,
+                  blockquote: ({ children }) => <blockquote className="border-l-2 border-amber-500/60 pl-4 italic text-[#a1a1aa] my-3">{children}</blockquote>,
+                  code: ({ className, children }) => {
+                    const isBlock = Boolean(className);
+                    if (isBlock) {
+                      return <code className="block font-mono text-[12.5px] text-[#ededed]">{children}</code>;
+                    }
+                    return <code className="font-mono text-[12.5px] bg-[#0e0e11] border border-[#27272a] px-1.5 py-0.5 rounded text-amber-300">{children}</code>;
+                  },
+                  pre: ({ children }) => <pre className="bg-[#0e0e11] border border-[#27272a] rounded-lg p-4 overflow-x-auto my-3 font-mono text-[12.5px]">{children}</pre>,
+                  table: ({ children }) => (
+                    <div className="overflow-x-auto my-4 border border-[#27272a] rounded-lg">
+                      <table className="w-full text-left border-collapse text-[13px]">{children}</table>
+                    </div>
+                  ),
+                  thead: ({ children }) => <thead className="bg-[#0e0e11] text-[#ededed] border-b border-[#27272a]">{children}</thead>,
+                  th: ({ children }) => <th className="px-3.5 py-2.5 font-semibold border-r border-[#27272a] last:border-r-0">{children}</th>,
+                  td: ({ children }) => <td className="px-3.5 py-2.5 border-t border-r border-[#27272a] last:border-r-0 text-[#d4d4d8]">{children}</td>,
+                }}
+              >
                 {result.analysis_output}
-              </pre>
+              </ReactMarkdown>
             </div>
           </div>
         )}

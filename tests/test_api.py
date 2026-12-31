@@ -1,3 +1,4 @@
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -123,3 +124,102 @@ def test_analyze_response_includes_latency_and_deterministic_hits(monkeypatch):
     assert isinstance(body["latency_ms"], int) and body["latency_ms"] >= 0
     assert body["deterministic_hits"] >= 2
     assert body["model_used"] == "gemini-3.5-flash-lite"
+    assert body["routing_node"] == "gemini-3.5-flash-lite"
+    audit = body["static_audit"]
+    assert audit["deterministic_baseline_cost"] == 280.32
+    assert audit["budget_status"] == "UNSET"
+    assert any(
+        r["type"] == "aws_instance" and r["sku"] == "m5.2xlarge" and r["monthly_cost"] == 280.32
+        for r in audit["parsed_resources"]
+    )
+    assert any(f["rule"] == "S3 Public Read" and f["severity"] == "HIGH" for f in audit["security_flags"])
+
+
+def test_budget_limit_status_pass_and_exceeded(monkeypatch):
+    limiter.reset()
+    markdown = "## Shift-Left Assessment\n" + ("Downsize m5.2xlarge and review bucket policy. " * 2)
+
+    class FakeModels:
+        def generate_content(self, *, model, contents, config):
+            return SimpleNamespace(
+                parsed=FinOpsAnalysis(
+                    analysis_output=markdown,
+                    initial_cost=280.32,
+                    optimized_cost=70.08,
+                    total_savings=210.24,
+                )
+            )
+
+    monkeypatch.setattr(main_module, "get_genai_client", lambda: SimpleNamespace(models=FakeModels()))
+    tf_prompt = 'resource "aws_instance" "web" { instance_type = "m5.2xlarge" }'
+
+    exceeded = client.post(
+        "/analyze-infrastructure",
+        json={"prompt": tf_prompt, "analysis_mode": "iac_scan", "budget_limit": 200.0},
+    )
+    assert exceeded.status_code == 200
+    assert exceeded.json()["static_audit"]["budget_status"] == "EXCEEDED"
+
+    passed = client.post(
+        "/analyze-infrastructure",
+        json={"prompt": tf_prompt, "analysis_mode": "iac_scan", "budget_limit": 350.0},
+    )
+    assert passed.status_code == 200
+    assert passed.json()["static_audit"]["budget_status"] == "PASS"
+
+    invalid_budget = client.post(
+        "/analyze-infrastructure",
+        json={"prompt": tf_prompt, "analysis_mode": "iac_scan", "budget_limit": -50.0},
+    )
+    assert invalid_budget.status_code == 422
+
+
+def test_degraded_static_only_when_gemini_unavailable(monkeypatch):
+    limiter.reset()
+    monkeypatch.setattr(main_module, "get_genai_client", lambda: None)
+
+    tf_prompt = (
+        'resource "aws_instance" "web" { instance_type = "m5.2xlarge" }\n'
+        'resource "aws_s3_bucket" "data" { acl = "public-read" }'
+    )
+    resp = client.post(
+        "/analyze-infrastructure",
+        json={"prompt": tf_prompt, "analysis_mode": "iac_scan", "budget_limit": 200.0},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["status"] == "Degraded (Static Only)"
+    assert body["model_used"] == "static-engine-only"
+    assert body["routing_node"] == "static-engine-only"
+    assert body["initial_cost"] == 280.32
+    assert body["optimized_cost"] == 280.32
+    assert body["savings"] == 0.0
+    assert body["static_audit"]["budget_status"] == "EXCEEDED"
+    assert any(f["rule"] == "S3 Public Read" for f in body["static_audit"]["security_flags"])
+
+
+def test_cli_blocks_demo_infra_and_writes_pr_markdown(tmp_path):
+    output_md = tmp_path / "stratox_pr_report.md"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "api.cli",
+            "--path",
+            "examples/demo_infra.tf",
+            "--budget",
+            "200",
+            "--output-md",
+            str(output_md),
+        ],
+        cwd=str(ROOT_DIR),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert proc.returncode == 1
+    report = output_md.read_text(encoding="utf-8")
+    assert "<!-- stratox-pr-audit -->" in report
+    assert "BLOCKED" in report
+    assert "$280.32" in report
+    assert "S3 Public Read" in report

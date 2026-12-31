@@ -198,8 +198,45 @@ def test_degraded_static_only_when_gemini_unavailable(monkeypatch):
     assert any(f["rule"] == "S3 Public Read" for f in body["static_audit"]["security_flags"])
 
 
-def test_cli_blocks_demo_infra_and_writes_pr_markdown(tmp_path):
+def test_cli_blocks_noncompliant_tf_and_writes_pr_markdown(tmp_path):
+    bad_tf = tmp_path / "bad_infra.tf"
+    bad_tf.write_text(
+        'resource "aws_instance" "web" {\n'
+        '  instance_type = "m5.2xlarge"\n'
+        '}\n'
+        'resource "aws_s3_bucket" "data" {\n'
+        '  acl = "public-read"\n'
+        '}\n',
+        encoding="utf-8",
+    )
     output_md = tmp_path / "stratox_pr_report.md"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "api.cli",
+            "--path",
+            str(bad_tf),
+            "--budget",
+            "200",
+            "--output-md",
+            str(output_md),
+        ],
+        cwd=str(ROOT_DIR),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert proc.returncode == 1
+    report = output_md.read_text(encoding="utf-8")
+    assert "<!-- stratox-pr-audit -->" in report
+    assert "BLOCKED" in report
+    assert "$280.32" in report
+    assert "S3 Public Read" in report
+
+
+def test_cli_passes_remediated_demo_infra(tmp_path):
+    output_md = tmp_path / "stratox_pr_pass.md"
     proc = subprocess.run(
         [
             sys.executable,
@@ -217,9 +254,9 @@ def test_cli_blocks_demo_infra_and_writes_pr_markdown(tmp_path):
         text=True,
         encoding="utf-8",
     )
-    assert proc.returncode == 1
+    assert proc.returncode == 0
     report = output_md.read_text(encoding="utf-8")
     assert "<!-- stratox-pr-audit -->" in report
-    assert "BLOCKED" in report
-    assert "$280.32" in report
-    assert "S3 Public Read" in report
+    assert "PASS" in report
+    assert "BLOCKED" not in report
+    assert "$30.37" in report

@@ -10,7 +10,9 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from api.engine import (  # noqa: E402
+    NAT_GATEWAY_MONTHLY_USD,
     anchor_cloud_pricing,
+    build_static_audit,
     evaluate_policies,
     load_policy_config,
     parse_terraform_hcl,
@@ -517,3 +519,269 @@ def test_load_policy_config_rejects_malformed_yaml(tmp_path):
     assert parsed_hcl["regions"] == ["us-east-1"]
     assert parsed_hcl["resources"][0]["tags"] == ["owner", "env"]
     assert evaluate_policies(parsed_hcl, load_policy_config(".stratox.yml")) == []
+
+
+def test_rds_multi_az_and_security_flags():
+    tf_code = (
+        'resource "aws_db_instance" "primary" {\n'
+        '  instance_class      = "db.r5.large"\n'
+        '  allocated_storage   = 100\n'
+        '  storage_type        = "gp3"\n'
+        '  multi_az            = true\n'
+        '  publicly_accessible = true\n'
+        '  storage_encrypted   = false\n'
+        '}\n'
+        'resource "aws_db_instance" "micro" {\n'
+        '  instance_class = "db.t3.micro"\n'
+        '}\n'
+    )
+    audit = build_static_audit(tf_code)
+    resources = {f"{r['type']}.{r['name']}": r for r in audit["parsed_resources"]}
+    assert resources["aws_db_instance.primary"]["label"] == "SKU"
+    assert resources["aws_db_instance.primary"]["sku"] == "db.r5.large"
+    assert resources["aws_db_instance.primary"]["monthly_cost"] == 381.00
+    assert resources["aws_db_instance.micro"]["monthly_cost"] == 12.41
+    flag_rules = {(f["severity"], f["rule"]) for f in audit["security_flags"]}
+    assert ("HIGH", "RDS Publicly Accessible") in flag_rules
+    assert ("HIGH", "Unencrypted Storage") in flag_rules
+
+
+def test_ebs_volume_gp2_gp3_and_variable_size_handling():
+    tf_code = (
+        'resource "aws_ebs_volume" "legacy" {\n'
+        '  size = 100\n'
+        '}\n'
+        'resource "aws_ebs_volume" "fast" {\n'
+        '  type = "gp3"\n'
+        '  size = 200\n'
+        '}\n'
+        'resource "aws_ebs_volume" "dynamic_vol" {\n'
+        '  type = "gp2"\n'
+        '  size = var.ebs_size\n'
+        '}\n'
+        'resource "aws_ebs_volume" "unset_vol" {\n'
+        '  type = "gp3"\n'
+        '}\n'
+    )
+    audit = build_static_audit(tf_code)
+    resources = {r["name"]: r for r in audit["parsed_resources"]}
+    assert resources["legacy"]["label"] == "Config"
+    assert resources["legacy"]["monthly_cost"] == 10.00
+    assert "gp2" in resources["legacy"]["sku"]
+    assert resources["fast"]["label"] == "Config"
+    assert resources["fast"]["monthly_cost"] == 16.00
+    assert "gp3" in resources["fast"]["sku"]
+    assert resources["dynamic_vol"]["label"] == "Config"
+    assert resources["dynamic_vol"]["monthly_cost"] == 0.0
+    assert "unset/variable" in resources["dynamic_vol"]["sku"]
+    assert resources["unset_vol"]["label"] == "Config"
+    assert resources["unset_vol"]["monthly_cost"] == 0.0
+
+
+def test_nat_gateway_reuses_monthly_constant():
+    tf_code = (
+        'resource "aws_nat_gateway" "nat" {\n'
+        '  allocation_id = "eipalloc-123456"\n'
+        '  subnet_id     = "subnet-123456"\n'
+        '}\n'
+    )
+    audit = build_static_audit(tf_code)
+    assert len(audit["parsed_resources"]) == 1
+    nat = audit["parsed_resources"][0]
+    assert nat["label"] == "SKU"
+    assert nat["monthly_cost"] == NAT_GATEWAY_MONTHLY_USD == 32.85
+
+
+def test_security_group_ast_port_ranges_without_duplicate_spam():
+    tf_high = (
+        'resource "aws_security_group" "admin_db" {\n'
+        '  ingress {\n'
+        '    from_port   = 22\n'
+        '    to_port     = 22\n'
+        '    protocol    = "tcp"\n'
+        '    cidr_blocks = ["0.0.0.0/0"]\n'
+        '  }\n'
+        '  ingress {\n'
+        '    from_port   = 3000\n'
+        '    to_port     = 4000\n'
+        '    protocol    = "tcp"\n'
+        '    cidr_blocks = ["0.0.0.0/0"]\n'
+        '  }\n'
+        '}\n'
+    )
+    audit_high = build_static_audit(tf_high)
+    sg_flags = audit_high["security_flags"]
+    assert len(sg_flags) == 1
+    assert sg_flags[0]["severity"] == "HIGH"
+    assert sg_flags[0]["rule"] == "Open Security Group"
+    assert "22 (SSH)" in sg_flags[0]["detail"]
+    assert "3306 (MySQL)" in sg_flags[0]["detail"]
+
+    tf_medium = (
+        'resource "aws_security_group" "web_public" {\n'
+        '  ingress {\n'
+        '    from_port   = 443\n'
+        '    to_port     = 443\n'
+        '    protocol    = "tcp"\n'
+        '    cidr_blocks = ["0.0.0.0/0"]\n'
+        '  }\n'
+        '}\n'
+    )
+    audit_med = build_static_audit(tf_medium)
+    assert len(audit_med["security_flags"]) == 1
+    assert audit_med["security_flags"][0]["severity"] == "MEDIUM"
+    assert audit_med["security_flags"][0]["rule"] == "Open Security Group"
+
+    tf_private = (
+        'resource "aws_security_group" "bastion_vpc_only" {\n'
+        '  ingress {\n'
+        '    from_port   = 22\n'
+        '    to_port     = 22\n'
+        '    protocol    = "tcp"\n'
+        '    cidr_blocks = ["10.0.0.0/8"]\n'
+        '  }\n'
+        '}\n'
+    )
+    assert build_static_audit(tf_private)["security_flags"] == []
+
+
+def test_regional_price_multipliers_and_fallback():
+    base_tf = (
+        'provider "aws" { region = "us-east-1" }\n'
+        'resource "aws_instance" "web" { instance_type = "t3.medium" }\n'
+    )
+    mumbai_tf = (
+        'provider "aws" { region = "ap-south-1" }\n'
+        'resource "aws_instance" "web" { instance_type = "t3.medium" }\n'
+    )
+    unlisted_tf = (
+        'provider "aws" { region = "sa-east-1" }\n'
+        'resource "aws_instance" "web" { instance_type = "t3.medium" }\n'
+    )
+    us_audit = build_static_audit(base_tf)
+    ap_audit = build_static_audit(mumbai_tf)
+    fallback_audit = build_static_audit(unlisted_tf)
+
+    assert us_audit["region"] == "us-east-1"
+    assert us_audit["region_multiplier"] == 1.0
+    assert us_audit["deterministic_baseline_cost"] == 30.37
+
+    assert ap_audit["region"] == "ap-south-1"
+    assert ap_audit["region_multiplier"] == 1.05
+    assert ap_audit["deterministic_baseline_cost"] == 31.89
+    assert "not live AWS Price List" in ap_audit["pricing_basis"]
+
+    assert fallback_audit["region"] == "sa-east-1"
+    assert fallback_audit["region_multiplier"] == 1.0
+    assert fallback_audit["deterministic_baseline_cost"] == 30.37
+
+
+def test_cli_base_path_pr_delta_and_stratox_base_exclusion(tmp_path):
+    head_dir = tmp_path / "repo"
+    head_dir.mkdir()
+    base_dir = head_dir / ".stratox-base"
+    base_dir.mkdir()
+
+    base_tf = (
+        'resource "aws_instance" "keep" {\n'
+        '  instance_type = "t3.medium"\n'
+        '  tags = { owner = "finops", env = "prod" }\n'
+        '}\n'
+        'resource "aws_instance" "app" {\n'
+        '  instance_type = "t3.medium"\n'
+        '  tags = { owner = "finops", env = "prod" }\n'
+        '}\n'
+        'resource "aws_ebs_volume" "old_vol" {\n'
+        '  type = "gp2"\n'
+        '  size = 100\n'
+        '  tags = { owner = "finops", env = "prod" }\n'
+        '}\n'
+    )
+    head_tf = (
+        'resource "aws_instance" "keep" {\n'
+        '  instance_type = "t3.medium"\n'
+        '  tags = { owner = "finops", env = "prod" }\n'
+        '}\n'
+        'resource "aws_instance" "app" {\n'
+        '  instance_type = "m5.large"\n'
+        '  tags = { owner = "finops", env = "prod" }\n'
+        '}\n'
+        'resource "aws_nat_gateway" "nat" {\n'
+        '  subnet_id = "subnet-123"\n'
+        '  tags = { owner = "finops", env = "prod" }\n'
+        '}\n'
+    )
+
+    (base_dir / "main.tf").write_text(base_tf, encoding="utf-8")
+    (head_dir / "main.tf").write_text(head_tf, encoding="utf-8")
+
+    # Base: 30.37 (keep) + 30.37 (app) + 10.00 (old_vol) = $70.74
+    # Head: 30.37 (keep) + 70.08 (app) + 32.85 (nat)     = $133.30
+    # Delta: +$62.56 (+39.71 MODIFIED, +32.85 ADDED, -10.00 REMOVED)
+    out_md = tmp_path / "delta_report.md"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "api.cli",
+            "--path",
+            str(head_dir),
+            "--base-path",
+            str(base_dir),
+            "--budget",
+            "200",
+            "--output-md",
+            str(out_md),
+        ],
+        cwd=str(ROOT_DIR),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert proc.returncode == 0
+    report = out_md.read_text(encoding="utf-8")
+    assert "**PR Cost Delta:** +$62.56/mo (Base: $70.74/mo → Head: $133.30/mo)" in report
+    assert "### Cost Delta Breakdown" in report
+    assert "| `ADDED` | `main.tf::aws_nat_gateway.nat` |" in report
+    assert "| `MODIFIED` | `main.tf::aws_instance.app` |" in report
+    assert "| `REMOVED` | `main.tf::aws_ebs_volume.old_vol` |" in report
+    assert "`+$32.85`" in report
+    assert "`+$39.71`" in report
+    assert "`-$10.00`" in report
+    assert "1 unchanged resource(s) omitted." in report
+    # Ensure .stratox-base inside head_dir was never double-counted in Head baseline ($133.30, not $204.04)
+    assert "**Deterministic Baseline Cost:** $133.30/mo" in report
+    assert ".stratox-base" not in report
+
+    # Also test negative delta formatting (-$...) using clean sibling base/head dirs
+    down_base = tmp_path / "down_base"
+    down_head = tmp_path / "down_head"
+    down_base.mkdir()
+    down_head.mkdir()
+    (down_base / "main.tf").write_text(head_tf, encoding="utf-8")
+    (down_head / "main.tf").write_text(base_tf, encoding="utf-8")
+
+    out_neg_md = tmp_path / "delta_neg_report.md"
+    proc_neg = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "api.cli",
+            "--path",
+            str(down_head),
+            "--base-path",
+            str(down_base),
+            "--budget",
+            "200",
+            "--output-md",
+            str(out_neg_md),
+        ],
+        cwd=str(ROOT_DIR),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert proc_neg.returncode == 0
+    neg_report = out_neg_md.read_text(encoding="utf-8")
+    assert "**PR Cost Delta:** -$62.56/mo (Base: $133.30/mo → Head: $70.74/mo)" in neg_report
+

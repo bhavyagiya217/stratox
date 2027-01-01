@@ -18,6 +18,13 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
+      - name: Checkout base ref for cost delta
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: .stratox-base
+          persist-credentials: false
+
       - name: Set up Python
         uses: actions/setup-python@v7
         with:
@@ -29,7 +36,7 @@ jobs:
       - name: Run Stratox deterministic static audit
         id: stratox
         continue-on-error: true
-        run: python -m api.cli --path . --config .stratox.yml --output-md stratox_pr_report.md
+        run: python -m api.cli --path . --base-path .stratox-base --config .stratox.yml --output-md stratox_pr_report.md
 
       - name: Post or update PR audit comment
         uses: actions/github-script@v9

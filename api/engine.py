@@ -1,7 +1,25 @@
+from copy import deepcopy
+from pathlib import Path
 import re
-from typing import Any
+from typing import Any, Optional
 
 import hcl2
+import yaml
+
+DEFAULT_POLICY: dict[str, Any] = {
+    "version": 1,
+    "budget": {
+        "monthly_limit_usd": None,
+    },
+    "security": {
+        "block_on_severities": ["HIGH", "CRITICAL"],
+    },
+    "rules": {
+        "blocked_instance_types": [],
+        "required_tags": [],
+        "allowed_regions": [],
+    },
+}
 
 SECURITY_RULES: tuple[tuple[str, str, re.Pattern[str], str], ...] = (
     (
@@ -144,6 +162,25 @@ def _unquote(value: Any) -> Any:
     return value
 
 
+def _dedupe(items: list[str]) -> list[str]:
+    return list(dict.fromkeys(items))
+
+
+def _extract_tag_keys(raw_tags: Any) -> list[str]:
+    keys: list[str] = []
+    if isinstance(raw_tags, dict):
+        for raw_key in raw_tags.keys():
+            if raw_key == "__is_block__":
+                continue
+            cleaned = str(_unquote(raw_key)).strip().lower()
+            if cleaned:
+                keys.append(cleaned)
+    elif isinstance(raw_tags, list):
+        for entry in raw_tags:
+            keys.extend(_extract_tag_keys(entry))
+    return _dedupe(keys)
+
+
 def _walk_hcl_block(
     node: Any,
     resource_id: str,
@@ -152,10 +189,20 @@ def _walk_hcl_block(
     risky_attributes: list[str],
     structured_flags: list[dict[str, str]],
     flat_attrs: dict[str, Any],
+    resource_tags: list[str],
 ) -> None:
     if isinstance(node, list):
         for item in node:
-            _walk_hcl_block(item, resource_id, instance_types, storage_types, risky_attributes, structured_flags, flat_attrs)
+            _walk_hcl_block(
+                item,
+                resource_id,
+                instance_types,
+                storage_types,
+                risky_attributes,
+                structured_flags,
+                flat_attrs,
+                resource_tags,
+            )
         return
     if not isinstance(node, dict):
         return
@@ -164,6 +211,10 @@ def _walk_hcl_block(
         if raw_key == "__is_block__":
             continue
         key = str(_unquote(raw_key))
+
+        if key in {"tags", "tags_all"}:
+            resource_tags.extend(_extract_tag_keys(raw_val))
+            continue
 
         if isinstance(raw_val, (dict, list)):
             if isinstance(raw_val, list):
@@ -180,9 +231,27 @@ def _walk_hcl_block(
                             })
                 for item in raw_val:
                     if isinstance(item, (dict, list)):
-                        _walk_hcl_block(item, resource_id, instance_types, storage_types, risky_attributes, structured_flags, flat_attrs)
+                        _walk_hcl_block(
+                            item,
+                            resource_id,
+                            instance_types,
+                            storage_types,
+                            risky_attributes,
+                            structured_flags,
+                            flat_attrs,
+                            resource_tags,
+                        )
             else:
-                _walk_hcl_block(raw_val, resource_id, instance_types, storage_types, risky_attributes, structured_flags, flat_attrs)
+                _walk_hcl_block(
+                    raw_val,
+                    resource_id,
+                    instance_types,
+                    storage_types,
+                    risky_attributes,
+                    structured_flags,
+                    flat_attrs,
+                    resource_tags,
+                )
             continue
 
         val = _unquote(raw_val)
@@ -252,10 +321,6 @@ def _walk_hcl_block(
             })
 
 
-def _dedupe(items: list[str]) -> list[str]:
-    return list(dict.fromkeys(items))
-
-
 def _resolve_resource_pricing(rtype: str, flat_attrs: dict[str, Any]) -> tuple[str, str, float]:
     for key in ("instance_type", "instance_class", "machine_type", "vm_size", "node_type"):
         raw_sku = flat_attrs.get(key)
@@ -286,7 +351,7 @@ def _resolve_resource_pricing(rtype: str, flat_attrs: dict[str, Any]) -> tuple[s
 
 
 def parse_terraform_hcl(prompt: str) -> dict[str, Any]:
-    """Parse Terraform HCL blocks when present and extract resources, SKUs, and risky attributes."""
+    """Parse Terraform HCL blocks when present and extract resources, tags, regions, SKUs, and risks."""
     if not prompt or not prompt.strip():
         return {}
     try:
@@ -294,8 +359,21 @@ def parse_terraform_hcl(prompt: str) -> dict[str, Any]:
     except Exception:
         return {}
 
-    if not isinstance(ast, dict) or not ast.get("resource"):
+    if not isinstance(ast, dict) or (not ast.get("resource") and not ast.get("provider")):
         return {}
+
+    regions: list[str] = []
+    raw_providers = ast.get("provider", [])
+    if isinstance(raw_providers, list):
+        for pblock in raw_providers:
+            if not isinstance(pblock, dict):
+                continue
+            for raw_pname, pbody in pblock.items():
+                pname = str(_unquote(raw_pname)).lower()
+                if pname == "aws" and isinstance(pbody, dict):
+                    raw_region = _unquote(pbody.get("region"))
+                    if isinstance(raw_region, str) and raw_region.strip():
+                        regions.append(raw_region.strip())
 
     resources: list[dict[str, Any]] = []
     parsed_resources: list[dict[str, Any]] = []
@@ -306,45 +384,49 @@ def parse_terraform_hcl(prompt: str) -> dict[str, Any]:
     structured_flags: list[dict[str, str]] = []
 
     raw_resources = ast.get("resource", [])
-    if not isinstance(raw_resources, list):
-        return {}
-
-    for block in raw_resources:
-        if not isinstance(block, dict):
-            continue
-        for raw_rtype, instances in block.items():
-            rtype = str(_unquote(raw_rtype))
-            if not isinstance(instances, dict):
+    if isinstance(raw_resources, list):
+        for block in raw_resources:
+            if not isinstance(block, dict):
                 continue
-            for raw_rname, body in instances.items():
-                rname = str(_unquote(raw_rname))
-                resource_id = f"{rtype}.{rname}"
-                flat_attrs: dict[str, Any] = {}
-                _walk_hcl_block(
-                    body,
-                    resource_id,
-                    instance_types,
-                    storage_types,
-                    risky_attributes,
-                    structured_flags,
-                    flat_attrs,
-                )
-                sku, label, monthly_cost = _resolve_resource_pricing(rtype, flat_attrs)
-                resource_types.append(rtype)
-                resources.append({
-                    "type": rtype,
-                    "name": rname,
-                    "attributes": flat_attrs,
-                })
-                parsed_resources.append({
-                    "type": rtype,
-                    "name": rname,
-                    "sku": sku,
-                    "label": label,
-                    "monthly_cost": monthly_cost,
-                })
+            for raw_rtype, instances in block.items():
+                rtype = str(_unquote(raw_rtype))
+                if not isinstance(instances, dict):
+                    continue
+                for raw_rname, body in instances.items():
+                    rname = str(_unquote(raw_rname))
+                    resource_id = f"{rtype}.{rname}"
+                    flat_attrs: dict[str, Any] = {}
+                    resource_tags: list[str] = []
+                    _walk_hcl_block(
+                        body,
+                        resource_id,
+                        instance_types,
+                        storage_types,
+                        risky_attributes,
+                        structured_flags,
+                        flat_attrs,
+                        resource_tags,
+                    )
+                    deduped_tags = _dedupe(resource_tags)
+                    sku, label, monthly_cost = _resolve_resource_pricing(rtype, flat_attrs)
+                    resource_types.append(rtype)
+                    resources.append({
+                        "type": rtype,
+                        "name": rname,
+                        "attributes": flat_attrs,
+                        "tags": deduped_tags,
+                    })
+                    parsed_resources.append({
+                        "type": rtype,
+                        "name": rname,
+                        "sku": sku,
+                        "label": label,
+                        "monthly_cost": monthly_cost,
+                        "tags": deduped_tags,
+                    })
 
-    if not resources:
+    deduped_regions = _dedupe(regions)
+    if not resources and not deduped_regions:
         return {}
 
     return {
@@ -353,9 +435,167 @@ def parse_terraform_hcl(prompt: str) -> dict[str, Any]:
         "resource_types": _dedupe(resource_types),
         "instance_types": _dedupe(instance_types),
         "storage_types": _dedupe(storage_types),
+        "regions": deduped_regions,
         "risky_attributes": _dedupe(risky_attributes),
         "structured_flags": structured_flags,
     }
+
+
+def _normalize_str_list(raw: Any, *, lower: bool = False, upper: bool = False) -> list[str]:
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ValueError(f"Expected list in policy configuration, got {type(raw).__name__}.")
+    result: list[str] = []
+    for item in raw:
+        text = str(item).strip()
+        if not text:
+            continue
+        if lower:
+            text = text.lower()
+        elif upper:
+            text = text.upper()
+        result.append(text)
+    return _dedupe(result)
+
+
+def load_policy_config(config_path: Optional[str] = None) -> dict[str, Any]:
+    """Load policy configuration from YAML and merge safely with defaults."""
+    policy = deepcopy(DEFAULT_POLICY)
+    if not config_path:
+        return policy
+
+    path = Path(config_path)
+    if not path.exists():
+        return policy
+
+    try:
+        raw_text = path.read_text(encoding="utf-8")
+        loaded = yaml.safe_load(raw_text)
+    except yaml.YAMLError as exc:
+        raise ValueError(f"Invalid YAML in policy config '{config_path}': {exc}") from exc
+
+    if loaded is None:
+        return policy
+    if not isinstance(loaded, dict):
+        raise ValueError(f"Policy config '{config_path}' must define a YAML mapping.")
+
+    if "version" in loaded:
+        policy["version"] = loaded["version"]
+
+    raw_budget = loaded.get("budget")
+    if raw_budget is not None:
+        if not isinstance(raw_budget, dict):
+            raise ValueError("Policy section 'budget' must be a mapping.")
+        if "monthly_limit_usd" in raw_budget and raw_budget["monthly_limit_usd"] is not None:
+            try:
+                limit = float(raw_budget["monthly_limit_usd"])
+            except (TypeError, ValueError) as exc:
+                raise ValueError("Policy 'budget.monthly_limit_usd' must be a number.") from exc
+            if limit < 0:
+                raise ValueError("Policy 'budget.monthly_limit_usd' must be non-negative.")
+            policy["budget"]["monthly_limit_usd"] = limit
+
+    raw_security = loaded.get("security")
+    if raw_security is not None:
+        if not isinstance(raw_security, dict):
+            raise ValueError("Policy section 'security' must be a mapping.")
+        if "block_on_severities" in raw_security:
+            policy["security"]["block_on_severities"] = _normalize_str_list(
+                raw_security.get("block_on_severities"),
+                upper=True,
+            )
+
+    raw_rules = loaded.get("rules")
+    if raw_rules is not None:
+        if not isinstance(raw_rules, dict):
+            raise ValueError("Policy section 'rules' must be a mapping.")
+        if "blocked_instance_types" in raw_rules:
+            policy["rules"]["blocked_instance_types"] = _normalize_str_list(
+                raw_rules.get("blocked_instance_types"),
+                lower=True,
+            )
+        if "required_tags" in raw_rules:
+            policy["rules"]["required_tags"] = _normalize_str_list(
+                raw_rules.get("required_tags"),
+                lower=True,
+            )
+        if "allowed_regions" in raw_rules:
+            policy["rules"]["allowed_regions"] = _normalize_str_list(
+                raw_rules.get("allowed_regions"),
+                lower=True,
+            )
+
+    return policy
+
+
+def evaluate_policies(
+    parsed_hcl: dict[str, Any],
+    policy: dict[str, Any],
+    file_label: str = "",
+) -> list[dict[str, str]]:
+    """Evaluate parsed Terraform HCL data against repo Policy-as-Code rules."""
+    if not parsed_hcl or not policy:
+        return []
+
+    rules = policy.get("rules") or {}
+    blocked_types = {s.lower() for s in rules.get("blocked_instance_types", [])}
+    required_tags = _dedupe([str(t).strip().lower() for t in rules.get("required_tags", []) if str(t).strip()])
+    allowed_regions = {str(r).strip().lower() for r in rules.get("allowed_regions", []) if str(r).strip()}
+
+    prefix = f"{file_label} — " if file_label else ""
+    violations: list[dict[str, str]] = []
+
+    if allowed_regions:
+        for region in parsed_hcl.get("regions", []):
+            if str(region).strip().lower() not in allowed_regions:
+                violations.append({
+                    "severity": "HIGH",
+                    "rule": "Disallowed Region",
+                    "detail": (
+                        f'{prefix}provider "aws" region "{region}" is not in allowed_regions '
+                        f"({', '.join(sorted(allowed_regions))})"
+                    ),
+                })
+
+    resources = parsed_hcl.get("resources") or parsed_hcl.get("parsed_resources") or []
+    for res in resources:
+        rtype = str(res.get("type", ""))
+        rname = str(res.get("name", ""))
+        attrs = res.get("attributes") or {}
+        sku_candidate = (
+            attrs.get("instance_type")
+            or attrs.get("instance_class")
+            or attrs.get("machine_type")
+            or attrs.get("vm_size")
+            or attrs.get("node_type")
+            or (res.get("sku") if res.get("label", "SKU") == "SKU" else None)
+        )
+        if isinstance(sku_candidate, str) and sku_candidate.strip().lower() in blocked_types:
+            violations.append({
+                "severity": "HIGH",
+                "rule": "Blocked Instance Type",
+                "detail": f'{prefix}{rtype}.{rname}: instance type "{sku_candidate.strip()}" is blocked by policy',
+            })
+
+        if required_tags and rtype.startswith("aws_"):
+            present_tags = {str(t).strip().lower() for t in res.get("tags", [])}
+            missing = [tag for tag in required_tags if tag not in present_tags]
+            if missing:
+                violations.append({
+                    "severity": "MEDIUM",
+                    "rule": "Missing Required Tags",
+                    "detail": f"{prefix}{rtype}.{rname}: missing required tag(s): {', '.join(missing)}",
+                })
+
+    deduped: list[dict[str, str]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for item in violations:
+        key = (item["severity"], item["rule"], item["detail"])
+        if key not in seen:
+            seen.add(key)
+            deduped.append(item)
+    return deduped
 
 
 def scan_security_rules(prompt: str, hcl_data: dict[str, Any] | None = None) -> list[str]:

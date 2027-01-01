@@ -1,5 +1,5 @@
 "use client";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import {
@@ -7,7 +7,7 @@ import {
   Activity, DollarSign, ArrowRight,
   CheckCircle2, Cloud, Globe, ShieldAlert,
   Building, CreditCard, Download, Copy, Check, AlertCircle,
-  History, Trash2
+  History, Trash2, Upload, Cpu, ShieldCheck
 } from "lucide-react";
 
 const BACKEND_URL = process.env.NEXT_PUBLIC_API_URL || "https://stratox.onrender.com";
@@ -16,9 +16,31 @@ const MAX_HISTORY_ITEMS = 10;
 
 type AnalysisMode = "design" | "iac_scan" | "zombie_hunter" | "multi_cloud" | "security";
 
+interface ParsedResource {
+  type: string;
+  name: string;
+  sku: string;
+  label?: string;
+  monthly_cost: number;
+}
+
+interface SecurityFlag {
+  severity: string;
+  rule: string;
+  detail: string;
+}
+
+interface StaticAudit {
+  parsed_resources: ParsedResource[];
+  security_flags: SecurityFlag[];
+  deterministic_baseline_cost: number;
+  budget_status: "PASS" | "EXCEEDED" | "UNSET";
+}
+
 interface AnalysisResult {
   pillar_addressed: string;
   model_used?: string;
+  routing_node?: string;
   analysis_output: string;
   initial_cost: number;
   optimized_cost: number;
@@ -27,6 +49,7 @@ interface AnalysisResult {
   status: string;
   latency_ms?: number;
   deterministic_hits?: number;
+  static_audit?: StaticAudit;
 }
 
 interface ScanHistoryEntry {
@@ -45,7 +68,7 @@ interface ScanHistoryEntry {
 const MODE_LABELS: Record<AnalysisMode, string> = {
   design: "Architecture",
   iac_scan: "IaC Scan",
-  zombie_hunter: "Zombies",
+  zombie_hunter: "Idle Waste",
   multi_cloud: "Multi-Cloud",
   security: "Security",
 };
@@ -57,6 +80,7 @@ function formatLatency(ms?: number): string {
 
 export default function StratoxCommandCenter() {
   const [prompt, setPrompt] = useState("");
+  const [budgetLimit, setBudgetLimit] = useState("");
   const [analysisMode, setAnalysisMode] = useState<AnalysisMode>("design");
   const [result, setResult] = useState<AnalysisResult | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -65,6 +89,7 @@ export default function StratoxCommandCenter() {
   const [history, setHistory] = useState<ScanHistoryEntry[]>([]);
   const [loading, setLoading] = useState(false);
   const [copied, setCopied] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     try {
@@ -105,6 +130,23 @@ export default function StratoxCommandCenter() {
     setError(null);
   };
 
+  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    try {
+      const content = await file.text();
+      if (!content.trim()) {
+        setError(`Uploaded file "${file.name}" is empty.`);
+        return;
+      }
+      setError(null);
+      setPrompt(content);
+    } catch {
+      setError(`Unable to read "${file.name}".`);
+    }
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const trimmedPrompt = prompt.trim();
@@ -119,6 +161,16 @@ export default function StratoxCommandCenter() {
       return;
     }
 
+    let parsedBudget: number | null = null;
+    if (budgetLimit.trim() !== "") {
+      const candidate = Number(budgetLimit);
+      if (!Number.isFinite(candidate) || candidate < 0) {
+        setError("Monthly budget cap must be a valid non-negative number.");
+        return;
+      }
+      parsedBudget = candidate;
+    }
+
     setLoading(true);
     setResult(null);
     setError(null);
@@ -127,10 +179,22 @@ export default function StratoxCommandCenter() {
     const timeoutId = setTimeout(() => controller.abort(), 60000);
 
     try {
+      const payload: {
+        prompt: string;
+        analysis_mode: AnalysisMode;
+        budget_limit?: number;
+      } = {
+        prompt: trimmedPrompt,
+        analysis_mode: analysisMode,
+      };
+      if (parsedBudget !== null) {
+        payload.budget_limit = parsedBudget;
+      }
+
       const res = await fetch(`${BACKEND_URL}/analyze-infrastructure`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ prompt: trimmedPrompt, analysis_mode: analysisMode }),
+        body: JSON.stringify(payload),
         signal: controller.signal,
       });
 
@@ -176,7 +240,7 @@ export default function StratoxCommandCenter() {
         prompt: trimmedPrompt,
         promptSnippet: snippet,
         savings: parsedSavings,
-        model_used: normalizedResult.model_used || "Primary Node",
+        model_used: normalizedResult.routing_node || normalizedResult.model_used || "Primary Node",
         latency_ms: normalizedResult.latency_ms,
         deterministic_hits: normalizedResult.deterministic_hits,
         result: normalizedResult,
@@ -239,7 +303,7 @@ export default function StratoxCommandCenter() {
     if (!result) return;
     const dateStr = new Date().toISOString().split('T')[0];
     const runSavings = Number(result.total_savings ?? result.savings ?? 0);
-    const reportContent = `# Stratox FinOps Intelligence Report\n\n**Analysis Mode:** ${analysisMode.toUpperCase()}\n**Timestamp:** ${new Date().toLocaleString()}\n**Routing Node:** ${result.pillar_addressed}\n**Model Used:** ${result.model_used || "Unknown"}\n\n### FinOps Telemetry\n- **Initial Projected Cost:** $${Number(result.initial_cost ?? 0).toFixed(2)}/mo\n- **Optimized Cost:** $${Number(result.optimized_cost ?? 0).toFixed(2)}/mo\n- **Total Savings Realized:** $${runSavings.toFixed(2)}/mo\n\n---\n\n## Architecture & Remediation Details\n\n${result.analysis_output}`;
+    const reportContent = `# Stratox FinOps Intelligence Report\n\n**Analysis Mode:** ${analysisMode.toUpperCase()}\n**Timestamp:** ${new Date().toLocaleString()}\n**Routing Node:** ${result.pillar_addressed}\n**Model Used:** ${result.routing_node || result.model_used || "Unknown"}\n\n### FinOps Telemetry\n- **Initial Projected Cost:** $${Number(result.initial_cost ?? 0).toFixed(2)}/mo\n- **Optimized Cost:** $${Number(result.optimized_cost ?? 0).toFixed(2)}/mo\n- **Total Savings Realized:** $${runSavings.toFixed(2)}/mo\n\n---\n\n## Architecture & Remediation Details\n\n${result.analysis_output}`;
     const blob = new Blob([reportContent], { type: "text/markdown" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
@@ -252,6 +316,7 @@ export default function StratoxCommandCenter() {
   };
 
   const resultSavings = Number(result?.total_savings ?? result?.savings ?? 0);
+  const staticAudit = result?.static_audit;
 
   return (
     <div className="min-h-screen bg-[#0e0e11] text-[#a1a1aa] font-sans selection:bg-amber-500/20">
@@ -284,28 +349,26 @@ export default function StratoxCommandCenter() {
             <h1 className="text-3xl font-semibold text-[#ededed] tracking-tight mb-2">Infrastructure Intelligence</h1>
             <p className="text-[15px] text-[#71717a]">Scan IaC, analyze cost leaks, compare cloud pricing, and enforce security.</p>
           </div>
-          <div className="flex items-center gap-6 bg-[#18181b] px-6 py-4 rounded-xl border border-[#27272a] shadow-sm shrink-0 overflow-x-auto">
-            <div>
+          <div className="w-full md:w-auto grid grid-cols-1 sm:grid-cols-3 gap-4 sm:gap-6 bg-[#18181b] px-5 py-4 rounded-xl border border-[#27272a] shadow-sm">
+            <div className="min-w-0">
               <p className="text-[11px] text-[#71717a] uppercase tracking-widest font-semibold mb-1.5">Monitored Spend</p>
               <p className="text-xl font-mono text-[#ededed] flex items-center gap-1.5 leading-none">
-                <CreditCard className="w-4 h-4 text-[#71717a]"/>
+                <CreditCard className="w-4 h-4 text-[#71717a] shrink-0"/>
                 ${totalMonitoredSpend.toFixed(2)}
               </p>
             </div>
-            <div className="w-px h-10 bg-[#27272a]"></div>
-            <div>
+            <div className="min-w-0 border-t sm:border-t-0 sm:border-l border-[#27272a] pt-3 sm:pt-0 sm:pl-6">
               <p className="text-[11px] text-[#71717a] uppercase tracking-widest font-semibold mb-1.5">Total Savings</p>
               <p className="text-xl font-mono text-[#ededed] flex items-center gap-1.5 leading-none">
-                <DollarSign className="w-4 h-4 text-amber-500"/>
+                <DollarSign className="w-4 h-4 text-amber-500 shrink-0"/>
                 ${totalSavings.toFixed(2)}
               </p>
             </div>
-            <div className="w-px h-10 bg-[#27272a]"></div>
-            <div>
+            <div className="min-w-0 border-t sm:border-t-0 sm:border-l border-[#27272a] pt-3 sm:pt-0 sm:pl-6">
               <p className="text-[11px] text-[#71717a] uppercase tracking-widest font-semibold mb-1.5">Routing Node</p>
-              <p className="text-[14px] font-medium text-[#ededed] flex items-center gap-2">
-                <Activity className="w-3.5 h-3.5 text-amber-500"/>
-                {result ? (result.model_used || (result.status?.includes("Failover") ? "HA Pool" : "Primary Node")) : "Standby"}
+              <p className="text-[14px] font-medium text-[#ededed] flex items-center gap-2 break-all">
+                <Activity className="w-3.5 h-3.5 text-amber-500 shrink-0"/>
+                {result ? (result.routing_node || result.model_used || (result.status?.includes("Failover") ? "HA Pool" : "Primary Node")) : "Standby"}
               </p>
               {result && (result.latency_ms !== undefined || result.deterministic_hits !== undefined) && (
                 <p className="text-[11px] font-mono text-[#71717a] mt-1">
@@ -326,7 +389,7 @@ export default function StratoxCommandCenter() {
               <Code2 className="w-4 h-4"/> IaC Scan
             </button>
             <button type="button" onClick={() => handleModeChange("zombie_hunter")} className={`flex shrink-0 items-center gap-2 px-4 py-2.5 text-[13px] font-medium transition-all rounded-t-lg ${analysisMode === "zombie_hunter" ? "text-[#ededed] bg-[#18181b] border-t border-l border-r border-[#27272a]" : "text-[#71717a] hover:text-[#a1a1aa] border-t border-l border-r border-transparent"}`}>
-              <Terminal className="w-4 h-4"/> Zombies
+              <Terminal className="w-4 h-4"/> Idle Waste
             </button>
             <button type="button" onClick={() => handleModeChange("multi_cloud")} className={`flex shrink-0 items-center gap-2 px-4 py-2.5 text-[13px] font-medium transition-all rounded-t-lg ${analysisMode === "multi_cloud" ? "text-[#ededed] bg-[#18181b] border-t border-l border-r border-[#27272a]" : "text-[#71717a] hover:text-[#a1a1aa] border-t border-l border-r border-transparent"}`}>
               <Globe className="w-4 h-4"/> Multi-Cloud Compare
@@ -343,18 +406,53 @@ export default function StratoxCommandCenter() {
                 className="w-full h-36 bg-[#0e0e11] border border-[#27272a] rounded-lg px-4 py-3 text-[#ededed] focus:border-amber-500/50 focus:ring-1 focus:ring-amber-500/50 focus:outline-none resize-none font-mono text-[13px] placeholder:text-[#52525b] leading-relaxed transition-all shadow-inner"
                 placeholder={getPlaceholder()}
             />
-            <div className="flex justify-end mt-5">
-              <button
-                  type="submit"
-                  disabled={loading || !prompt.trim()}
-                  className="bg-[#ededed] hover:bg-white text-[#0e0e11] px-6 py-2.5 rounded-lg font-semibold text-[13px] disabled:opacity-50 transition-colors flex items-center gap-2 shadow-sm"
-              >
-                  {loading ? (
-                    <span className="flex items-center gap-2"><Activity className="w-4 h-4 animate-spin"/> Processing...</span>
-                  ) : (
-                    <span className="flex items-center gap-2">Execute Analysis <ArrowRight className="w-4 h-4"/></span>
-                  )}
-              </button>
+            <div className="flex flex-wrap items-center justify-between gap-3 mt-5">
+              <div className="flex items-center gap-3">
+                {analysisMode === "iac_scan" && (
+                  <>
+                    <input
+                      ref={fileInputRef}
+                      type="file"
+                      accept=".tf,.hcl,.txt"
+                      onChange={handleFileUpload}
+                      className="hidden"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => fileInputRef.current?.click()}
+                      className="flex items-center gap-2 px-3.5 py-2 text-[12px] font-medium text-[#d4d4d8] bg-[#0e0e11] hover:bg-[#27272a] border border-[#27272a] rounded-lg transition-colors"
+                    >
+                      <Upload className="w-3.5 h-3.5 text-amber-500" /> Upload .tf File
+                    </button>
+                  </>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-3 ml-auto">
+                <div className="flex items-center bg-[#0e0e11] border border-[#27272a] rounded-lg px-3 py-2 focus-within:border-amber-500/50 focus-within:ring-1 focus-within:ring-amber-500/50 transition-all">
+                  <DollarSign className="w-3.5 h-3.5 text-[#71717a] mr-1 shrink-0" />
+                  <input
+                    type="number"
+                    min="0"
+                    step="any"
+                    aria-label="Monthly Budget Cap ($)"
+                    value={budgetLimit}
+                    onChange={(e) => setBudgetLimit(e.target.value)}
+                    placeholder="Budget cap ($/mo)"
+                    className="w-36 bg-transparent text-[12.5px] font-mono text-[#ededed] placeholder:text-[#52525b] focus:outline-none"
+                  />
+                </div>
+                <button
+                    type="submit"
+                    disabled={loading || !prompt.trim()}
+                    className="bg-[#ededed] hover:bg-white text-[#0e0e11] px-6 py-2.5 rounded-lg font-semibold text-[13px] disabled:opacity-50 transition-colors flex items-center gap-2 shadow-sm"
+                >
+                    {loading ? (
+                      <span className="flex items-center gap-2"><Activity className="w-4 h-4 animate-spin"/> Processing...</span>
+                    ) : (
+                      <span className="flex items-center gap-2">Execute Analysis <ArrowRight className="w-4 h-4"/></span>
+                    )}
+                </button>
+              </div>
             </div>
           </form>
         </div>
@@ -370,73 +468,183 @@ export default function StratoxCommandCenter() {
         )}
 
         {result && !loading && (
-          <div className="border border-[#27272a] bg-[#18181b] rounded-xl overflow-hidden shadow-sm animate-in fade-in duration-500">
-            <div className="bg-[#0e0e11]/50 px-5 py-3.5 border-b border-[#27272a] flex flex-col xl:flex-row justify-between items-start xl:items-center gap-4">
-              <div className="flex items-center gap-2.5">
-                <CheckCircle2 className="w-4 h-4 text-amber-500 shrink-0" />
-                <span className="text-[13px] font-semibold text-[#ededed] tracking-wide truncate">Analysis Complete</span>
-              </div>
-              <div className="flex flex-wrap items-center gap-3 w-full xl:w-auto">
-                <div className="flex items-center bg-[#0e0e11] border border-[#27272a] rounded-lg p-1 mr-2">
-                  <span className="text-[12px] font-mono text-[#71717a] px-2" title="Initial Projected Cost">
-                    Before: ${Number(result.initial_cost ?? 0).toFixed(2)}
+          <div className="space-y-6 animate-in fade-in duration-500">
+            <section className="border border-[#27272a] bg-[#18181b] rounded-xl overflow-hidden shadow-sm">
+              <div className="bg-[#0e0e11]/50 px-5 py-3.5 border-b border-[#27272a] flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5">
+                  <ShieldCheck className="w-4 h-4 text-amber-500 shrink-0" />
+                  <span className="text-[13px] font-semibold text-[#ededed] tracking-wide">
+                    Static Engine Audit (Deterministic Python)
                   </span>
-                  {resultSavings > 0 && (
-                    <>
-                      <ArrowRight className="w-3 h-3 text-[#52525b]" />
-                      <span className="text-[12px] font-mono text-emerald-400 px-2" title="Cost after Stratox Optimization">
-                        After: ${Number(result.optimized_cost ?? 0).toFixed(2)}
-                      </span>
-                      <div className="w-px h-4 bg-[#27272a] mx-1"></div>
-                      <span className="text-[12px] font-mono font-medium text-[#0e0e11] bg-amber-500 px-2 py-0.5 rounded-md">
-                        Saved: ${resultSavings.toFixed(2)}
-                      </span>
-                    </>
+                </div>
+                <div className="flex items-center gap-2.5">
+                  {staticAudit && (
+                    <span className="text-[12px] font-mono text-[#a1a1aa] bg-[#0e0e11] border border-[#27272a] px-2.5 py-1 rounded-md">
+                      Baseline: ${Number(staticAudit.deterministic_baseline_cost ?? 0).toFixed(2)}/mo
+                    </span>
+                  )}
+                  {staticAudit?.budget_status === "PASS" && (
+                    <span className="text-[11px] font-mono font-semibold uppercase tracking-wide text-emerald-300 bg-emerald-950/60 border border-emerald-500/40 px-2.5 py-1 rounded-md">
+                      PASS
+                    </span>
+                  )}
+                  {staticAudit?.budget_status === "EXCEEDED" && (
+                    <span className="text-[11px] font-mono font-semibold uppercase tracking-wide text-red-300 bg-red-950/60 border border-red-500/40 px-2.5 py-1 rounded-md">
+                      BUDGET EXCEEDED
+                    </span>
                   )}
                 </div>
-                <button type="button" aria-label="Copy analysis output" onClick={handleCopy} className="p-1.5 text-[#71717a] hover:text-[#ededed] bg-[#18181b] hover:bg-[#27272a] border border-[#27272a] rounded-md transition-colors flex items-center gap-1.5">
-                  {copied ? <Check className="w-4 h-4 text-emerald-500" /> : <Copy className="w-4 h-4" />}
-                  {copied && <span className="text-[11px] font-medium text-emerald-500">Copied!</span>}
-                </button>
-                <button type="button" onClick={handleDownload} className="flex items-center gap-1.5 px-3 py-1.5 text-[12px] font-medium text-[#ededed] bg-[#27272a] hover:bg-[#3f3f46] rounded-md transition-colors">
-                  <Download className="w-3.5 h-3.5" /> Export
-                </button>
               </div>
-            </div>
-            <div className="p-6 md:p-8 overflow-x-auto text-[14.5px] text-[#d4d4d8] leading-relaxed space-y-4">
-              <ReactMarkdown
-                remarkPlugins={[remarkGfm]}
-                components={{
-                  h1: ({ children }) => <h1 className="text-xl font-semibold text-[#ededed] mt-5 mb-2 border-b border-[#27272a] pb-2">{children}</h1>,
-                  h2: ({ children }) => <h2 className="text-lg font-semibold text-[#ededed] mt-5 mb-2">{children}</h2>,
-                  h3: ({ children }) => <h3 className="text-base font-semibold text-[#ededed] mt-4 mb-1.5">{children}</h3>,
-                  p: ({ children }) => <p className="text-[#d4d4d8] leading-relaxed my-2.5">{children}</p>,
-                  strong: ({ children }) => <strong className="font-semibold text-[#ededed]">{children}</strong>,
-                  ul: ({ children }) => <ul className="list-disc pl-5 space-y-1.5 my-2.5">{children}</ul>,
-                  ol: ({ children }) => <ol className="list-decimal pl-5 space-y-1.5 my-2.5">{children}</ol>,
-                  li: ({ children }) => <li className="text-[#d4d4d8]">{children}</li>,
-                  blockquote: ({ children }) => <blockquote className="border-l-2 border-amber-500/60 pl-4 italic text-[#a1a1aa] my-3">{children}</blockquote>,
-                  code: ({ className, children }) => {
-                    const isBlock = Boolean(className);
-                    if (isBlock) {
-                      return <code className="block font-mono text-[12.5px] text-[#ededed]">{children}</code>;
-                    }
-                    return <code className="font-mono text-[12.5px] bg-[#0e0e11] border border-[#27272a] px-1.5 py-0.5 rounded text-amber-300">{children}</code>;
-                  },
-                  pre: ({ children }) => <pre className="bg-[#0e0e11] border border-[#27272a] rounded-lg p-4 overflow-x-auto my-3 font-mono text-[12.5px]">{children}</pre>,
-                  table: ({ children }) => (
-                    <div className="overflow-x-auto my-4 border border-[#27272a] rounded-lg">
-                      <table className="w-full text-left border-collapse text-[13px]">{children}</table>
-                    </div>
-                  ),
-                  thead: ({ children }) => <thead className="bg-[#0e0e11] text-[#ededed] border-b border-[#27272a]">{children}</thead>,
-                  th: ({ children }) => <th className="px-3.5 py-2.5 font-semibold border-r border-[#27272a] last:border-r-0">{children}</th>,
-                  td: ({ children }) => <td className="px-3.5 py-2.5 border-t border-r border-[#27272a] last:border-r-0 text-[#d4d4d8]">{children}</td>,
-                }}
-              >
-                {result.analysis_output}
-              </ReactMarkdown>
-            </div>
+
+              <div className="p-5 space-y-4">
+                {!staticAudit || (staticAudit.parsed_resources.length === 0 && staticAudit.security_flags.length === 0) ? (
+                  <p className="text-[13px] text-[#71717a]">
+                    No Terraform HCL resource blocks or deterministic static rule violations detected.
+                  </p>
+                ) : (
+                  <>
+                    {staticAudit.parsed_resources.length > 0 && (
+                      <div className="space-y-2">
+                        <p className="text-[11px] text-[#71717a] uppercase tracking-widest font-semibold">
+                          Parsed HCL Resources
+                        </p>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                          {staticAudit.parsed_resources.map((res, idx) => (
+                            <div
+                              key={`${res.type}-${res.name}-${idx}`}
+                              className="flex items-center justify-between gap-3 bg-[#0e0e11] border border-[#27272a] rounded-lg px-3.5 py-2.5"
+                            >
+                              <div className="flex items-center gap-2.5 min-w-0">
+                                <Cpu className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                                <div className="min-w-0">
+                                  <p className="text-[12.5px] font-mono text-[#ededed] truncate">
+                                    {res.type}.{res.name}
+                                  </p>
+                                  <p className="text-[11px] font-mono text-[#71717a] truncate">
+                                    {res.label || (res.type === "aws_s3_bucket" || res.sku === "standard" || res.sku === "public-read" || res.sku === "public-read-write" ? "Config" : "SKU")}: {res.sku}
+                                  </p>
+                                </div>
+                              </div>
+                              <span className="text-[12px] font-mono text-[#d4d4d8] bg-[#18181b] border border-[#27272a] px-2 py-0.5 rounded shrink-0">
+                                ${Number(res.monthly_cost ?? 0).toFixed(2)}/mo
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {staticAudit.security_flags.length > 0 && (
+                      <div className="space-y-2">
+                        <p className="text-[11px] text-[#71717a] uppercase tracking-widest font-semibold">
+                          Security Flags
+                        </p>
+                        <div className="flex flex-col gap-2">
+                          {staticAudit.security_flags.map((flag, idx) => {
+                            const isHigh = flag.severity === "CRITICAL" || flag.severity === "HIGH";
+                            return (
+                              <div
+                                key={`${flag.rule}-${idx}`}
+                                className={`flex items-start gap-2.5 px-3.5 py-2.5 rounded-lg border text-[12.5px] ${
+                                  isHigh
+                                    ? "border-red-500/40 bg-red-950/30 text-red-200"
+                                    : "border-amber-500/40 bg-amber-950/30 text-amber-200"
+                                }`}
+                              >
+                                <span
+                                  className={`text-[10px] font-mono font-semibold uppercase px-1.5 py-0.5 rounded shrink-0 mt-0.5 ${
+                                    isHigh
+                                      ? "bg-red-500/20 text-red-300 border border-red-500/30"
+                                      : "bg-amber-500/20 text-amber-300 border border-amber-500/30"
+                                  }`}
+                                >
+                                  {flag.severity}
+                                </span>
+                                <div className="min-w-0">
+                                  <span className="font-semibold text-[#ededed]">{flag.rule}:</span>{" "}
+                                  <span className="font-mono text-[12px]">{flag.detail}</span>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
+            </section>
+
+            <section className="border border-[#27272a] bg-[#18181b] rounded-xl overflow-hidden shadow-sm">
+              <div className="bg-[#0e0e11]/50 px-5 py-3.5 border-b border-[#27272a] flex flex-col xl:flex-row justify-between items-start xl:items-center gap-4">
+                <div className="flex items-center gap-2.5">
+                  <CheckCircle2 className="w-4 h-4 text-amber-500 shrink-0" />
+                  <span className="text-[13px] font-semibold text-[#ededed] tracking-wide truncate">
+                    AI Optimization Plan
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-3 w-full xl:w-auto">
+                  <div className="flex items-center bg-[#0e0e11] border border-[#27272a] rounded-lg p-1 mr-2">
+                    <span className="text-[12px] font-mono text-[#71717a] px-2" title="Initial Projected Cost">
+                      Before: ${Number(result.initial_cost ?? 0).toFixed(2)}
+                    </span>
+                    {resultSavings > 0 && (
+                      <>
+                        <ArrowRight className="w-3 h-3 text-[#52525b]" />
+                        <span className="text-[12px] font-mono text-emerald-400 px-2" title="Cost after Stratox Optimization">
+                          After: ${Number(result.optimized_cost ?? 0).toFixed(2)}
+                        </span>
+                        <div className="w-px h-4 bg-[#27272a] mx-1"></div>
+                        <span className="text-[12px] font-mono font-medium text-[#0e0e11] bg-amber-500 px-2 py-0.5 rounded-md">
+                          Saved: ${resultSavings.toFixed(2)}
+                        </span>
+                      </>
+                    )}
+                  </div>
+                  <button type="button" aria-label="Copy analysis output" onClick={handleCopy} className="p-1.5 text-[#71717a] hover:text-[#ededed] bg-[#18181b] hover:bg-[#27272a] border border-[#27272a] rounded-md transition-colors flex items-center gap-1.5">
+                    {copied ? <Check className="w-4 h-4 text-emerald-500" /> : <Copy className="w-4 h-4" />}
+                    {copied && <span className="text-[11px] font-medium text-emerald-500">Copied!</span>}
+                  </button>
+                  <button type="button" onClick={handleDownload} className="flex items-center gap-1.5 px-3 py-1.5 text-[12px] font-medium text-[#ededed] bg-[#27272a] hover:bg-[#3f3f46] rounded-md transition-colors">
+                    <Download className="w-3.5 h-3.5" /> Export
+                  </button>
+                </div>
+              </div>
+              <div className="p-6 md:p-8 overflow-x-auto text-[14.5px] text-[#d4d4d8] leading-relaxed space-y-4">
+                <ReactMarkdown
+                  remarkPlugins={[remarkGfm]}
+                  components={{
+                    h1: ({ children }) => <h1 className="text-xl font-semibold text-[#ededed] mt-5 mb-2 border-b border-[#27272a] pb-2">{children}</h1>,
+                    h2: ({ children }) => <h2 className="text-lg font-semibold text-[#ededed] mt-5 mb-2">{children}</h2>,
+                    h3: ({ children }) => <h3 className="text-base font-semibold text-[#ededed] mt-4 mb-1.5">{children}</h3>,
+                    p: ({ children }) => <p className="text-[#d4d4d8] leading-relaxed my-2.5">{children}</p>,
+                    strong: ({ children }) => <strong className="font-semibold text-[#ededed]">{children}</strong>,
+                    ul: ({ children }) => <ul className="list-disc pl-5 space-y-1.5 my-2.5">{children}</ul>,
+                    ol: ({ children }) => <ol className="list-decimal pl-5 space-y-1.5 my-2.5">{children}</ol>,
+                    li: ({ children }) => <li className="text-[#d4d4d8]">{children}</li>,
+                    blockquote: ({ children }) => <blockquote className="border-l-2 border-amber-500/60 pl-4 italic text-[#a1a1aa] my-3">{children}</blockquote>,
+                    code: ({ className, children }) => {
+                      const isBlock = Boolean(className);
+                      if (isBlock) {
+                        return <code className="block font-mono text-[12.5px] text-[#ededed]">{children}</code>;
+                      }
+                      return <code className="font-mono text-[12.5px] bg-[#0e0e11] border border-[#27272a] px-1.5 py-0.5 rounded text-amber-300">{children}</code>;
+                    },
+                    pre: ({ children }) => <pre className="bg-[#0e0e11] border border-[#27272a] rounded-lg p-4 overflow-x-auto my-3 font-mono text-[12.5px]">{children}</pre>,
+                    table: ({ children }) => (
+                      <div className="overflow-x-auto my-4 border border-[#27272a] rounded-lg">
+                        <table className="w-full text-left border-collapse text-[13px]">{children}</table>
+                      </div>
+                    ),
+                    thead: ({ children }) => <thead className="bg-[#0e0e11] text-[#ededed] border-b border-[#27272a]">{children}</thead>,
+                    th: ({ children }) => <th className="px-3.5 py-2.5 font-semibold border-r border-[#27272a] last:border-r-0">{children}</th>,
+                    td: ({ children }) => <td className="px-3.5 py-2.5 border-t border-r border-[#27272a] last:border-r-0 text-[#d4d4d8]">{children}</td>,
+                  }}
+                >
+                  {result.analysis_output}
+                </ReactMarkdown>
+              </div>
+            </section>
           </div>
         )}
 

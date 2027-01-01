@@ -2,7 +2,7 @@ import logging
 import os
 import time
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Optional
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request
@@ -17,9 +17,9 @@ from slowapi.errors import RateLimitExceeded
 from slowapi.util import get_remote_address
 
 try:
-    from api.engine import anchor_cloud_pricing, parse_terraform_hcl, scan_security_rules
+    from api.engine import anchor_cloud_pricing, build_static_audit, parse_terraform_hcl, scan_security_rules
 except ImportError:
-    from engine import anchor_cloud_pricing, parse_terraform_hcl, scan_security_rules
+    from engine import anchor_cloud_pricing, build_static_audit, parse_terraform_hcl, scan_security_rules
 
 load_dotenv(dotenv_path=Path(__file__).resolve().parent / ".env")
 
@@ -55,16 +55,13 @@ _client: genai.Client | None = None
 PER_MODEL_TIMEOUT_MS = 20_000
 
 
-def get_genai_client() -> genai.Client:
-    """Lazily construct the Gemini client after .env loading."""
+def get_genai_client() -> Optional[genai.Client]:
+    """Lazily construct the Gemini client after .env loading, returning None if unconfigured."""
     global _client
     if _client is None:
         api_key = os.getenv("GEMINI_API_KEY", "").strip()
         if not api_key or api_key == "your_gemini_api_key_here":
-            raise HTTPException(
-                status_code=503,
-                detail="AI analysis service temporarily unavailable.",
-            )
+            return None
         _client = genai.Client(
             api_key=api_key,
             http_options=types.HttpOptions(
@@ -81,6 +78,7 @@ AnalysisMode = Literal["design", "iac_scan", "zombie_hunter", "multi_cloud", "se
 class CloudRequest(BaseModel):
     prompt: str = Field(..., min_length=5, max_length=4000)
     analysis_mode: AnalysisMode = "design"
+    budget_limit: Optional[float] = Field(default=None, ge=0.0)
 
     @field_validator("prompt", mode="before")
     @classmethod
@@ -212,8 +210,6 @@ def analyze_infra(request: Request, payload: CloudRequest):
         ),
     )
 
-    client = get_genai_client()
-
     model_chain = [
         ("gemini-3.5-flash-lite", False),
         ("gemini-3.1-flash-lite", True),
@@ -221,33 +217,71 @@ def analyze_infra(request: Request, payload: CloudRequest):
         ("gemini-4-argon", True),
     ]
 
-    for model_name, is_failover in model_chain:
-        try:
-            response = client.models.generate_content(
-                model=model_name,
-                contents=enriched_prompt,
-                config=config,
-            )
-            parsed = parse_gemini_result(response)
-            latency_ms = int(round((time.perf_counter() - start_time) * 1000))
-            return {
-                "pillar_addressed": f"{agent_name} (Failover Node)" if is_failover else agent_name,
-                "model_used": model_name,
-                "analysis_output": parsed.analysis_output,
-                "initial_cost": parsed.initial_cost,
-                "optimized_cost": parsed.optimized_cost,
-                "savings": parsed.total_savings,
-                "total_savings": parsed.total_savings,
-                "status": "Success (Failover)" if is_failover else "Success",
-                "latency_ms": latency_ms,
-                "deterministic_hits": deterministic_hits,
-            }
-        except Exception as exc:
-            logger.warning("Model %s failed (%s)", model_name, exc)
-            if not _is_retryable_error(exc):
-                break
+    try:
+        client = get_genai_client()
+    except HTTPException as exc:
+        logger.warning("Gemini client unavailable (%s); falling back to static audit.", exc.detail)
+        client = None
 
-    raise HTTPException(
-        status_code=503,
-        detail="AI analysis service temporarily unavailable.",
+    if client is not None:
+        for model_name, is_failover in model_chain:
+            try:
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=enriched_prompt,
+                    config=config,
+                )
+                parsed = parse_gemini_result(response)
+                static_audit = build_static_audit(
+                    payload.prompt,
+                    hcl_data=hcl_data,
+                    budget_limit=payload.budget_limit,
+                    initial_cost=parsed.initial_cost,
+                )
+                latency_ms = int(round((time.perf_counter() - start_time) * 1000))
+                return {
+                    "pillar_addressed": f"{agent_name} (Failover Node)" if is_failover else agent_name,
+                    "model_used": model_name,
+                    "routing_node": model_name,
+                    "analysis_output": parsed.analysis_output,
+                    "initial_cost": parsed.initial_cost,
+                    "optimized_cost": parsed.optimized_cost,
+                    "savings": parsed.total_savings,
+                    "total_savings": parsed.total_savings,
+                    "status": "Success (Failover)" if is_failover else "Success",
+                    "latency_ms": latency_ms,
+                    "deterministic_hits": deterministic_hits,
+                    "static_audit": static_audit,
+                }
+            except Exception as exc:
+                logger.warning("Model %s failed (%s)", model_name, exc)
+                if not _is_retryable_error(exc):
+                    break
+
+    static_audit = build_static_audit(
+        payload.prompt,
+        hcl_data=hcl_data,
+        budget_limit=payload.budget_limit,
+        initial_cost=0.0,
     )
+    baseline_cost = float(static_audit["deterministic_baseline_cost"])
+    latency_ms = int(round((time.perf_counter() - start_time) * 1000))
+    degraded_notice = (
+        "### AI Advisory Unavailable — Deterministic Static Audit Only\n\n"
+        "The live AI optimization layer is currently unavailable or unconfigured. "
+        "Deterministic Python HCL parsing, SKU pricing anchors, and security rule flags are shown above."
+    )
+    return {
+        "pillar_addressed": f"{agent_name} (Static Fallback)",
+        "model_used": "static-engine-only",
+        "routing_node": "static-engine-only",
+        "analysis_output": degraded_notice,
+        "initial_cost": baseline_cost,
+        "optimized_cost": baseline_cost,
+        "savings": 0.0,
+        "total_savings": 0.0,
+        "status": "Degraded (Static Only)",
+        "latency_ms": latency_ms,
+        "deterministic_hits": deterministic_hits,
+        "static_audit": static_audit,
+    }

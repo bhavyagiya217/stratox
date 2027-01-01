@@ -38,7 +38,7 @@ Stratox is a deterministic Cloud Financial Operations (FinOps) and DevSecOps pla
 
 ## GitHub PR Bot, PR Cost Delta & Policy-as-Code
 
-The deterministic CLI (`api/cli.py`) and GitHub Action (`.github/workflows/stratox-pr-audit.yml`) run on pull requests touching `**.tf`, `.stratox.yml`, or the workflow file—requiring **zero LLM API calls or secrets**:
+The deterministic CLI (`api/cli.py`) and GitHub Action (`.github/workflows/stratox-pr-audit.yml`) run on pull requests touching `**.tf`, `.stratox.yml`, `data/aws_pricing_snapshot.json` (including weekly `bot/aws-pricing-sync` pricing PRs), or the workflow file—requiring **zero LLM API calls or secrets**:
 
 - **Base vs. Head PR Cost Delta (`--base-path`):** Checks out the PR base commit into `.stratox-base` (excluded from head scans and `.gitignore`) and passes `--base-path .stratox-base` to emit `**PR Cost Delta:** +/-$.../mo (Base: $.../mo → Head: $.../mo)` and a `### Cost Delta Breakdown` table (`ADDED`, `MODIFIED`, `REMOVED`, plus unchanged count).
 - **Policy-as-Code Gate:** Auto-discovers `.stratox.yml` (or accepts `--config <path>` and optional `--budget <usd>` override) and exits `1` when Head exceeds `monthly_limit_usd` or triggers any security/policy finding in `block_on_severities`.
@@ -51,8 +51,11 @@ The deterministic CLI (`api/cli.py`) and GitHub Action (`.github/workflows/strat
   - **Remediation (`ed92ae3`) & In-Place Pass ([Actions Run `53152474192`](https://github.com/bhavyagiya217/stratox/actions/runs/53152474192)):** Swapped to `t3.medium` (`$30.37/mo`) and `acl = "private"`, updating the **same** PR comment ([comment `8283197627`](https://github.com/bhavyagiya217/stratox/pull/2#issuecomment-8283197627)) in-place to `✅ PASS` (`$30.37/mo` vs `$200.00/mo`) and flipping `stratox-audit` green in `17s`.
 - **PR #3 Policy-as-Code Verification (https://github.com/bhavyagiya217/stratox/pull/3):** Executed `.stratox.yml` gate live in CI ([Actions Run `53164324642`](https://github.com/bhavyagiya217/stratox/actions/runs/53164324642)), passing in `14s`.
 - **PR #4 PR Cost Delta Verification (https://github.com/bhavyagiya217/stratox/pull/4):** Verified `.stratox-base` dual-checkout and `--base-path` delta report live in CI ([Actions Run `53319454674`](https://github.com/bhavyagiya217/stratox/actions/runs/53319454674), merged at `03b6d4e`), confirming zero double-counting and `$0.00/mo` delta on unchanged resources in `20s`.
+- **Draft PR #6 Non-Compliant Cost Delta & Policy-Block Showcase (`DO NOT MERGE` — https://github.com/bhavyagiya217/stratox/pull/6):** Kept intentionally unmerged as live CI evidence of non-zero PR Cost Delta (`Base: $30.37/mo` → `Head: $791.52/mo`, `+$761.15/mo`) priced from `aws-price-list-snapshot` (`2027-01-01T17:06:13Z`) in `eu-west-3`. Detected `5` `HIGH` violations (`3` Security: `RDS Publicly Accessible`, `Unencrypted Storage`, `Open Security Group` + `2` Policy: `Blocked Instance Type`, `Disallowed Region`) plus `3` `MEDIUM` `Missing Required Tags` warnings, blocking the PR check in `18s` ([Actions Run `53324456845`](https://github.com/bhavyagiya217/stratox/actions/runs/53324456845), [Comment `#8311299452`](https://github.com/bhavyagiya217/stratox/pull/6#issuecomment-8311299452)).
 
 ![PR #2 In-Place PASS Comment](docs/assets/pr2-pass.png)
+
+![PR #6 Blocked Cost Delta & Policy Audit](docs/assets/pr6-blocked-delta.png)
 
 ---
 

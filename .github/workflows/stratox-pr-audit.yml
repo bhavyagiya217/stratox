@@ -5,6 +5,7 @@ on:
     paths:
       - '**.tf'
       - '.stratox.yml'
+      - 'data/aws_pricing_snapshot.json'
       - '.github/workflows/stratox-pr-audit.yml'
 
 permissions:

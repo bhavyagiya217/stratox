@@ -5,3 +5,4 @@ python-dotenv
 pydantic
 slowapi
 python-hcl2
+PyYAML

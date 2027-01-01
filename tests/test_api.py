@@ -9,7 +9,13 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from api.engine import anchor_cloud_pricing, parse_terraform_hcl, scan_security_rules  # noqa: E402
+from api.engine import (  # noqa: E402
+    anchor_cloud_pricing,
+    evaluate_policies,
+    load_policy_config,
+    parse_terraform_hcl,
+    scan_security_rules,
+)
 import api.main as main_module  # noqa: E402
 from api.main import FinOpsAnalysis, app, limiter, parse_gemini_result  # noqa: E402
 
@@ -260,3 +266,254 @@ def test_cli_passes_remediated_demo_infra(tmp_path):
     assert "PASS" in report
     assert "BLOCKED" not in report
     assert "$30.37" in report
+
+
+def test_policy_blocks_blocked_instance_type_even_when_budget_is_high(tmp_path):
+    tf_file = tmp_path / "blocked_sku.tf"
+    tf_file.write_text(
+        'resource "aws_db_instance" "big" {\n'
+        '  instance_class = "db.r5.12xlarge"\n'
+        '  tags = {\n'
+        '    owner = "platform"\n'
+        '    env   = "prod"\n'
+        '  }\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    policy_file = tmp_path / ".stratox.yml"
+    policy_file.write_text(
+        "version: 1\n"
+        "security:\n"
+        "  block_on_severities: [HIGH, CRITICAL]\n"
+        "rules:\n"
+        "  blocked_instance_types: [m5.2xlarge, db.r5.12xlarge]\n"
+        "  required_tags: [owner, env]\n",
+        encoding="utf-8",
+    )
+    output_md = tmp_path / "blocked_sku_report.md"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "api.cli",
+            "--path",
+            str(tf_file),
+            "--config",
+            str(policy_file),
+            "--budget",
+            "5000",
+            "--output-md",
+            str(output_md),
+        ],
+        cwd=str(ROOT_DIR),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert proc.returncode == 1
+    report = output_md.read_text(encoding="utf-8")
+    assert "BLOCKED" in report
+    assert "Blocked Instance Type" in report
+    assert "`HIGH`" in report
+
+
+def test_policy_blocks_disallowed_aws_region(tmp_path):
+    tf_file = tmp_path / "bad_region.tf"
+    tf_file.write_text(
+        'provider "aws" {\n'
+        '  region = "eu-west-3"\n'
+        '}\n'
+        'resource "aws_instance" "app" {\n'
+        '  instance_type = "t3.medium"\n'
+        '  tags = {\n'
+        '    owner = "finops"\n'
+        '    env   = "staging"\n'
+        '  }\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    output_md = tmp_path / "region_report.md"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "api.cli",
+            "--path",
+            str(tf_file),
+            "--config",
+            ".stratox.yml",
+            "--output-md",
+            str(output_md),
+        ],
+        cwd=str(ROOT_DIR),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert proc.returncode == 1
+    report = output_md.read_text(encoding="utf-8")
+    assert "BLOCKED" in report
+    assert "Disallowed Region" in report
+    assert "eu-west-3" in report
+
+
+def test_policy_missing_required_tags_warns_medium_and_blocks_when_configured(tmp_path):
+    tf_file = tmp_path / "missing_tags.tf"
+    tf_file.write_text(
+        'provider "aws" {\n'
+        '  region = "us-east-1"\n'
+        '}\n'
+        'resource "aws_instance" "untagged" {\n'
+        '  instance_type = "t3.medium"\n'
+        '}\n',
+        encoding="utf-8",
+    )
+
+    # Default .stratox.yml blocks only HIGH & CRITICAL -> MEDIUM warning passes (exit 0)
+    warn_md = tmp_path / "warn_report.md"
+    proc_warn = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "api.cli",
+            "--path",
+            str(tf_file),
+            "--config",
+            ".stratox.yml",
+            "--output-md",
+            str(warn_md),
+        ],
+        cwd=str(ROOT_DIR),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert proc_warn.returncode == 0
+    warn_report = warn_md.read_text(encoding="utf-8")
+    assert "PASS" in warn_report
+    assert "Missing Required Tags" in warn_report
+    assert "`MEDIUM`" in warn_report
+
+    # Adding MEDIUM to block_on_severities causes exit code 1
+    strict_policy = tmp_path / "strict.yml"
+    strict_policy.write_text(
+        "version: 1\n"
+        "budget:\n"
+        "  monthly_limit_usd: 200.0\n"
+        "security:\n"
+        "  block_on_severities: [MEDIUM, HIGH, CRITICAL]\n"
+        "rules:\n"
+        "  required_tags: [owner, env]\n",
+        encoding="utf-8",
+    )
+    strict_md = tmp_path / "strict_report.md"
+    proc_strict = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "api.cli",
+            "--path",
+            str(tf_file),
+            "--config",
+            str(strict_policy),
+            "--output-md",
+            str(strict_md),
+        ],
+        cwd=str(ROOT_DIR),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert proc_strict.returncode == 1
+    assert "BLOCKED" in strict_md.read_text(encoding="utf-8")
+
+
+def test_cli_budget_flag_overrides_policy_monthly_limit(tmp_path):
+    tf_file = tmp_path / "override.tf"
+    tf_file.write_text(
+        'resource "aws_instance" "web" {\n'
+        '  instance_type = "m5.large"\n'
+        '  tags = {\n'
+        '    owner = "finops"\n'
+        '    env   = "prod"\n'
+        '  }\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    policy_file = tmp_path / "tight.yml"
+    policy_file.write_text(
+        "version: 1\n"
+        "budget:\n"
+        "  monthly_limit_usd: 50.0\n"
+        "security:\n"
+        "  block_on_severities: [HIGH, CRITICAL]\n",
+        encoding="utf-8",
+    )
+
+    # Without --budget, $70.08 exceeds policy's $50.00 -> blocked (1)
+    blocked_md = tmp_path / "blocked.md"
+    proc_blocked = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "api.cli",
+            "--path",
+            str(tf_file),
+            "--config",
+            str(policy_file),
+            "--output-md",
+            str(blocked_md),
+        ],
+        cwd=str(ROOT_DIR),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert proc_blocked.returncode == 1
+    assert "BLOCKED" in blocked_md.read_text(encoding="utf-8")
+
+    # Explicit --budget 100 overrides policy's $50.00 -> passes (0)
+    pass_md = tmp_path / "pass.md"
+    proc_pass = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "api.cli",
+            "--path",
+            str(tf_file),
+            "--config",
+            str(policy_file),
+            "--budget",
+            "100",
+            "--output-md",
+            str(pass_md),
+        ],
+        cwd=str(ROOT_DIR),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert proc_pass.returncode == 0
+    assert "PASS" in pass_md.read_text(encoding="utf-8")
+    assert "$100.00/mo" in pass_md.read_text(encoding="utf-8")
+
+
+def test_load_policy_config_rejects_malformed_yaml(tmp_path):
+    bad_yaml = tmp_path / "bad.yml"
+    bad_yaml.write_text("budget:\n  monthly_limit_usd: [unclosed\n", encoding="utf-8")
+    try:
+        load_policy_config(str(bad_yaml))
+        raise AssertionError("Expected ValueError on malformed YAML")
+    except ValueError as exc:
+        assert "Invalid YAML" in str(exc)
+
+    parsed_hcl = parse_terraform_hcl(
+        'provider "aws" { region = "us-east-1" }\n'
+        'resource "aws_instance" "ok" {\n'
+        '  instance_type = "t3.medium"\n'
+        '  tags = { owner = "team", env = "dev" }\n'
+        '}\n'
+    )
+    assert parsed_hcl["regions"] == ["us-east-1"]
+    assert parsed_hcl["resources"][0]["tags"] == ["owner", "env"]
+    assert evaluate_policies(parsed_hcl, load_policy_config(".stratox.yml")) == []

@@ -1,0 +1,19 @@
+version: 1
+budget:
+  monthly_limit_usd: 200.0
+security:
+  block_on_severities:
+    - HIGH
+    - CRITICAL
+rules:
+  blocked_instance_types:
+    - m5.2xlarge
+    - m5.24xlarge
+    - db.r5.12xlarge
+  required_tags:
+    - owner
+    - env
+  allowed_regions:
+    - us-east-1
+    - us-east-2
+    - ap-south-1

@@ -1,14 +1,17 @@
+import json
 import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
+import pytest
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from api import db as db_module  # noqa: E402
 from api.engine import (  # noqa: E402
     NAT_GATEWAY_MONTHLY_USD,
     anchor_cloud_pricing,
@@ -16,12 +19,25 @@ from api.engine import (  # noqa: E402
     evaluate_policies,
     load_policy_config,
     parse_terraform_hcl,
+    reset_pricing_snapshot_cache,
     scan_security_rules,
 )
 import api.main as main_module  # noqa: E402
 from api.main import FinOpsAnalysis, app, limiter, parse_gemini_result  # noqa: E402
+from scripts.sync_aws_pricing import sync_aws_pricing  # noqa: E402
 
 client = TestClient(app)
+
+
+@pytest.fixture(autouse=True)
+def _isolated_sqlite_and_snapshot_cache(monkeypatch, tmp_path):
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.setenv("STRATOX_SQLITE_PATH", str(tmp_path / "test_stratox.db"))
+    db_module._INITIALIZED_TARGETS.clear()
+    reset_pricing_snapshot_cache()
+    yield
+    db_module._INITIALIZED_TARGETS.clear()
+    reset_pricing_snapshot_cache()
 
 
 def test_health_check_returns_ok():
@@ -521,7 +537,7 @@ def test_load_policy_config_rejects_malformed_yaml(tmp_path):
     assert evaluate_policies(parsed_hcl, load_policy_config(".stratox.yml")) == []
 
 
-def test_rds_multi_az_and_security_flags():
+def test_rds_multi_az_and_security_flags(monkeypatch):
     tf_code = (
         'resource "aws_db_instance" "primary" {\n'
         '  instance_class      = "db.r5.large"\n'
@@ -535,13 +551,22 @@ def test_rds_multi_az_and_security_flags():
         '  instance_class = "db.t3.micro"\n'
         '}\n'
     )
-    audit = build_static_audit(tf_code)
-    resources = {f"{r['type']}.{r['name']}": r for r in audit["parsed_resources"]}
-    assert resources["aws_db_instance.primary"]["label"] == "SKU"
-    assert resources["aws_db_instance.primary"]["sku"] == "db.r5.large"
+    # Real AWS MySQL us-east-1 snapshot rate: db.r5.large ($175.20) + 100*gp3 ($8.00) * 2 = $366.40
+    snap_audit = build_static_audit(tf_code)
+    snap_resources = {f"{r['type']}.{r['name']}": r for r in snap_audit["parsed_resources"]}
+    assert snap_resources["aws_db_instance.primary"]["label"] == "SKU"
+    assert snap_resources["aws_db_instance.primary"]["sku"] == "db.r5.large"
+    assert snap_resources["aws_db_instance.primary"]["monthly_cost"] == 366.40
+    assert snap_resources["aws_db_instance.micro"]["monthly_cost"] == 12.41
+    assert snap_audit["pricing_source"] == "aws-price-list-snapshot"
+
+    # Hardcoded fallback baseline rate when snapshot is disabled: ($182.50 + $8.00) * 2 = $381.00
+    monkeypatch.setenv("STRATOX_PRICING_SNAPSHOT_PATH", "")
+    fallback_audit = build_static_audit(tf_code)
+    resources = {f"{r['type']}.{r['name']}": r for r in fallback_audit["parsed_resources"]}
     assert resources["aws_db_instance.primary"]["monthly_cost"] == 381.00
-    assert resources["aws_db_instance.micro"]["monthly_cost"] == 12.41
-    flag_rules = {(f["severity"], f["rule"]) for f in audit["security_flags"]}
+    assert fallback_audit["pricing_source"] == "illustrative-baseline"
+    flag_rules = {(f["severity"], f["rule"]) for f in fallback_audit["security_flags"]}
     assert ("HIGH", "RDS Publicly Accessible") in flag_rules
     assert ("HIGH", "Unencrypted Storage") in flag_rules
 
@@ -645,7 +670,8 @@ def test_security_group_ast_port_ranges_without_duplicate_spam():
     assert build_static_audit(tf_private)["security_flags"] == []
 
 
-def test_regional_price_multipliers_and_fallback():
+def test_regional_price_multipliers_and_fallback(monkeypatch):
+    monkeypatch.setenv("STRATOX_PRICING_SNAPSHOT_PATH", "")
     base_tf = (
         'provider "aws" { region = "us-east-1" }\n'
         'resource "aws_instance" "web" { instance_type = "t3.medium" }\n'
@@ -784,4 +810,250 @@ def test_cli_base_path_pr_delta_and_stratox_base_exclusion(tmp_path):
     assert proc_neg.returncode == 0
     neg_report = out_neg_md.read_text(encoding="utf-8")
     assert "**PR Cost Delta:** -$62.56/mo (Base: $133.30/mo → Head: $70.74/mo)" in neg_report
+
+
+def test_sync_aws_pricing_offline_fixture_and_corrupt_region_preservation(tmp_path):
+    fixture_dir = tmp_path / "fixtures"
+    ec2_dir = fixture_dir / "AmazonEC2"
+    rds_dir = fixture_dir / "AmazonRDS"
+    ec2_dir.mkdir(parents=True)
+    rds_dir.mkdir(parents=True)
+
+    ec2_fixture = {
+        "formatVersion": "v1.0",
+        "products": {
+            "SKU_EC2": {
+                "productFamily": "Compute Instance",
+                "attributes": {
+                    "instanceType": "t3.medium",
+                    "operatingSystem": "Linux",
+                    "tenancy": "Shared",
+                    "preInstalledSw": "NA",
+                    "capacitystatus": "Used",
+                    "operation": "RunInstances",
+                    "marketoption": "OnDemand",
+                },
+            },
+            "SKU_GP3": {
+                "productFamily": "Storage",
+                "attributes": {
+                    "volumeApiName": "gp3",
+                    "usagetype": "EBS:VolumeUsage.gp3",
+                    "ebsAzConfiguration": "single-az",
+                },
+            },
+            "SKU_NAT": {
+                "productFamily": "NAT Gateway",
+                "attributes": {
+                    "usagetype": "NatGateway-Hours",
+                    "operation": "NatGateway",
+                },
+            },
+        },
+        "terms": {
+            "OnDemand": {
+                "SKU_EC2": {"O1": {"priceDimensions": {"R1": {"pricePerUnit": {"USD": "0.0500"}}}}},
+                "SKU_GP3": {"O2": {"priceDimensions": {"R2": {"pricePerUnit": {"USD": "0.0850"}}}}},
+                "SKU_NAT": {"O3": {"priceDimensions": {"R3": {"pricePerUnit": {"USD": "0.0480"}}}}},
+            }
+        },
+    }
+    rds_fixture = {
+        "formatVersion": "v1.0",
+        "products": {
+            "SKU_RDS": {
+                "productFamily": "Database Instance",
+                "attributes": {
+                    "instanceType": "db.r5.large",
+                    "databaseEngine": "MySQL",
+                    "deploymentOption": "Single-AZ",
+                    "licenseModel": "No license required",
+                    "usagetype": "InstanceUsage:db.r5.large",
+                },
+            },
+        },
+        "terms": {
+            "OnDemand": {
+                "SKU_RDS": {"O4": {"priceDimensions": {"R4": {"pricePerUnit": {"USD": "0.2600"}}}}},
+            }
+        },
+    }
+    (ec2_dir / "us-east-1.json").write_text(json.dumps(ec2_fixture), encoding="utf-8")
+    (rds_dir / "us-east-1.json").write_text(json.dumps(rds_fixture), encoding="utf-8")
+    # Corrupted fixture for ap-south-1 should warn and preserve prior snapshot values
+    (ec2_dir / "ap-south-1.json").write_text("{corrupt json", encoding="utf-8")
+
+    out_snap = tmp_path / "snapshot.json"
+    prior_snapshot = {
+        "schema_version": 1,
+        "source": "aws-price-list-bulk",
+        "generated_at": "2026-12-01T00:00:00Z",
+        "currency": "USD",
+        "hours_per_month": 730,
+        "regions": {
+            "ap-south-1": {
+                "ec2": {"t3.medium": 33.33, "m5.large": 74.0, "m5.2xlarge": 295.0, "m5.24xlarge": 3540.0},
+                "rds": {"db.t3.micro": 18.0, "db.t3.medium": 71.0, "db.r5.large": 197.0, "db.r5.12xlarge": 4730.0},
+                "ebs_per_gb": {"gp2": 0.114, "gp3": 0.0912},
+                "nat_gateway_hourly": 0.056,
+            }
+        },
+    }
+    out_snap.write_text(json.dumps(prior_snapshot), encoding="utf-8")
+
+    snapshot, warnings = sync_aws_pricing(
+        output_path=out_snap,
+        input_dir=fixture_dir,
+        regions=("us-east-1", "ap-south-1"),
+        max_workers=1,
+    )
+    assert snapshot["schema_version"] == 1
+    assert snapshot["hours_per_month"] == 730
+    assert snapshot["currency"] == "USD"
+    us = snapshot["regions"]["us-east-1"]
+    assert us["ec2"]["t3.medium"] == 36.50  # 0.05 * 730
+    assert us["ebs_per_gb"]["gp3"] == 0.085
+    assert us["nat_gateway_hourly"] == 0.048
+    assert us["rds"]["db.r5.large"] == 189.80  # 0.26 * 730
+    assert us["sources"]["ec2"]["t3.medium"] == "aws-price-list-bulk"
+    assert us["sources"]["ec2"]["m5.large"] == "illustrative-baseline"
+    # Prior snapshot data for ap-south-1 was preserved despite corrupt file
+    assert snapshot["regions"]["ap-south-1"]["ec2"]["t3.medium"] == 33.33
+    assert any("ap-south-1" in w for w in warnings)
+
+
+def test_engine_snapshot_loading_provenance_and_mixed_fallback(monkeypatch, tmp_path):
+    snap_file = tmp_path / "custom_snap.json"
+    snap_payload = {
+        "schema_version": 1,
+        "source": "aws-price-list-bulk",
+        "generated_at": "2027-01-01T12:00:00Z",
+        "currency": "USD",
+        "hours_per_month": 730,
+        "regions": {
+            "eu-west-1": {
+                "ec2": {"t3.medium": 35.0},
+                "rds": {},
+                "ebs_per_gb": {},
+                "nat_gateway_hourly": 0.048,
+            }
+        },
+    }
+    snap_file.write_text(json.dumps(snap_payload), encoding="utf-8")
+    monkeypatch.setenv("STRATOX_PRICING_SNAPSHOT_PATH", str(snap_file))
+
+    snap_only = build_static_audit(
+        'provider "aws" { region = "eu-west-1" }\n'
+        'resource "aws_instance" "web" { instance_type = "t3.medium" }\n'
+    )
+    assert snap_only["deterministic_baseline_cost"] == 35.0
+    assert snap_only["pricing_source"] == "aws-price-list-snapshot"
+    assert snap_only["pricing_as_of"] == "2027-01-01T12:00:00Z"
+
+    # Combine snapshot t3.medium with baseline-only m5.large (missing from custom_snap)
+    mixed = build_static_audit(
+        'provider "aws" { region = "eu-west-1" }\n'
+        'resource "aws_instance" "web" { instance_type = "t3.medium" }\n'
+        'resource "aws_instance" "worker" { instance_type = "m5.large" }\n'
+    )
+    # t3.medium from snapshot ($35.00) + m5.large fallback ($70.08 * 1.08 = $75.69) = $110.69
+    assert mixed["deterministic_baseline_cost"] == 110.69
+    assert mixed["pricing_source"] == "mixed-snapshot-and-baseline"
+    assert mixed["pricing_as_of"] == "2027-01-01T12:00:00Z"
+
+    # Unlisted region falls back purely to baseline
+    unlisted = build_static_audit(
+        'provider "aws" { region = "sa-east-1" }\n'
+        'resource "aws_instance" "web" { instance_type = "t3.medium" }\n'
+    )
+    assert unlisted["pricing_source"] == "illustrative-baseline"
+    assert unlisted["pricing_as_of"] is None
+    assert unlisted["deterministic_baseline_cost"] == 30.37
+
+
+def test_db_persistence_scan_redaction_and_policy_endpoints(monkeypatch):
+    limiter.reset()
+    monkeypatch.setattr(main_module, "get_genai_client", lambda: None)
+
+    db_info = client.get("/db-status")
+    assert db_info.status_code == 200
+    assert db_info.json() == {"backend": "sqlite", "connected": True}
+
+    tf_with_secret = (
+        'resource "aws_instance" "web" {\n'
+        '  instance_type = "m5.2xlarge"\n'
+        '  user_data     = "AKIAIOSFODNN7EXAMPLE"\n'
+        '}\n'
+    )
+    resp = client.post(
+        "/analyze-infrastructure",
+        json={"prompt": tf_with_secret, "analysis_mode": "iac_scan", "budget_limit": 200.0},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["persisted"] is True
+    assert isinstance(body["scan_id"], str) and len(body["scan_id"]) >= 8
+
+    scans_resp = client.get("/scans?limit=10")
+    assert scans_resp.status_code == 200
+    scans_data = scans_resp.json()
+    assert scans_data["backend"] == "sqlite"
+    assert scans_data["total_spend"] == 280.32
+    assert scans_data["total_savings"] == 0.0
+    assert len(scans_data["scans"]) == 1
+    stored = scans_data["scans"][0]
+    assert "AKIAIOSFODNN7EXAMPLE" not in stored["prompt_preview"]
+    assert "[REDACTED_AWS_KEY]" in stored["prompt_preview"]
+    assert stored["budget_status"] == "EXCEEDED"
+
+    # Policy GET/PUT/422 validation
+    initial_policy = client.get("/policy")
+    assert initial_policy.status_code == 200
+    assert initial_policy.json()["monthly_budget_usd"] is None
+
+    bad_policy = client.put("/policy", json={"monthly_budget_usd": -10.0})
+    assert bad_policy.status_code == 422
+
+    updated_policy = client.put("/policy", json={"monthly_budget_usd": 450.5})
+    assert updated_policy.status_code == 200
+    assert updated_policy.json()["monthly_budget_usd"] == 450.5
+    assert updated_policy.json()["persisted"] is True
+    assert client.get("/policy").json()["monthly_budget_usd"] == 450.5
+
+    # Clear scans
+    cleared = client.delete("/scans")
+    assert cleared.status_code == 200
+    assert cleared.json()["cleared"] is True
+    assert cleared.json()["deleted_count"] == 1
+    after_clear = client.get("/scans?limit=10").json()
+    assert after_clear["scans"] == []
+    assert after_clear["total_spend"] == 0.0
+
+
+def test_db_persistence_failure_degrades_gracefully(monkeypatch):
+    limiter.reset()
+    monkeypatch.setattr(main_module, "get_genai_client", lambda: None)
+
+    # Point Postgres at an unreachable invalid host so save_scan fails cleanly without crashing /analyze-infrastructure
+    monkeypatch.setenv("DATABASE_URL", "postgresql://bad:bad@127.0.0.1:1/nonexistent")
+
+    resp = client.post(
+        "/analyze-infrastructure",
+        json={
+            "prompt": 'resource "aws_instance" "web" { instance_type = "t3.medium" }',
+            "analysis_mode": "iac_scan",
+            "budget_limit": 100.0,
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["persisted"] is False
+    assert body["scan_id"] is None
+    assert body["static_audit"]["deterministic_baseline_cost"] == 30.37
+    assert body["static_audit"]["budget_status"] == "PASS"
+
+    status_resp = client.get("/db-status")
+    assert status_resp.status_code == 200
+    assert status_resp.json() == {"backend": "postgres", "connected": False}
+
 

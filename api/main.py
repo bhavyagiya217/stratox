@@ -1,3 +1,4 @@
+from contextlib import asynccontextmanager
 import logging
 import os
 import time
@@ -5,7 +6,7 @@ from pathlib import Path
 from typing import Literal, Optional
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from google import genai
@@ -17,15 +18,25 @@ from slowapi.errors import RateLimitExceeded
 from slowapi.util import get_remote_address
 
 try:
+    from api import db
     from api.engine import anchor_cloud_pricing, build_static_audit, parse_terraform_hcl, scan_security_rules
 except ImportError:
+    import db
     from engine import anchor_cloud_pricing, build_static_audit, parse_terraform_hcl, scan_security_rules
 
 load_dotenv(dotenv_path=Path(__file__).resolve().parent / ".env")
 
 logger = logging.getLogger("stratox")
 limiter = Limiter(key_func=get_remote_address)
-app = FastAPI()
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    db.init_db()
+    yield
+
+
+app = FastAPI(lifespan=lifespan)
 app.state.limiter = limiter
 
 
@@ -86,6 +97,10 @@ class CloudRequest(BaseModel):
         if isinstance(value, str):
             return value.strip()
         return value
+
+
+class PolicyUpdateRequest(BaseModel):
+    monthly_budget_usd: Optional[float] = Field(default=None, ge=0.0)
 
 
 class FinOpsAnalysis(BaseModel):
@@ -150,6 +165,84 @@ def _is_retryable_error(exc: Exception) -> bool:
 @app.get("/")
 async def health_check():
     return {"status": "ok"}
+
+
+@app.get("/db-status")
+def db_status():
+    return db.get_db_status()
+
+
+@app.get("/scans")
+def get_scans(limit: int = Query(default=10, ge=1, le=50)):
+    return db.list_scans(limit=limit, workspace_id="default")
+
+
+@app.delete("/scans")
+def delete_scans():
+    return db.clear_scans(workspace_id="default")
+
+
+@app.get("/policy")
+def read_policy():
+    return db.get_workspace_policy(workspace_id="default")
+
+
+@app.put("/policy")
+def update_policy(payload: PolicyUpdateRequest):
+    return db.upsert_workspace_policy(payload.monthly_budget_usd, workspace_id="default")
+
+
+def _persist_and_build_response(
+    *,
+    payload: CloudRequest,
+    agent_name: str,
+    model_used: str,
+    status_label: str,
+    pillar_addressed: str,
+    analysis_output: str,
+    initial_cost: float,
+    optimized_cost: float,
+    total_savings: float,
+    static_audit: dict,
+    start_time: float,
+    deterministic_hits: int,
+) -> dict:
+    latency_ms = int(round((time.perf_counter() - start_time) * 1000))
+    scan_id = db.save_scan(
+        analysis_mode=payload.analysis_mode,
+        prompt=payload.prompt,
+        initial_cost=initial_cost,
+        optimized_cost=optimized_cost,
+        savings=total_savings,
+        baseline_cost=float(static_audit.get("deterministic_baseline_cost", 0.0)),
+        budget_limit=payload.budget_limit,
+        budget_status=str(static_audit.get("budget_status", "UNSET")),
+        region=str(static_audit.get("region", "us-east-1")),
+        pricing_source=str(static_audit.get("pricing_source", "illustrative-baseline")),
+        model_used=model_used,
+        status=status_label,
+        latency_ms=latency_ms,
+        deterministic_hits=deterministic_hits,
+        static_audit=static_audit,
+        analysis_output=analysis_output,
+        workspace_id="default",
+    )
+    return {
+        "pillar_addressed": pillar_addressed,
+        "model_used": model_used,
+        "routing_node": model_used,
+        "analysis_output": analysis_output,
+        "initial_cost": initial_cost,
+        "optimized_cost": optimized_cost,
+        "savings": total_savings,
+        "total_savings": total_savings,
+        "status": status_label,
+        "latency_ms": latency_ms,
+        "deterministic_hits": deterministic_hits,
+        "static_audit": static_audit,
+        "scan_id": scan_id,
+        "persisted": scan_id is not None,
+    }
 
 
 @app.post("/analyze-infrastructure")
@@ -238,21 +331,20 @@ def analyze_infra(request: Request, payload: CloudRequest):
                     budget_limit=payload.budget_limit,
                     initial_cost=parsed.initial_cost,
                 )
-                latency_ms = int(round((time.perf_counter() - start_time) * 1000))
-                return {
-                    "pillar_addressed": f"{agent_name} (Failover Node)" if is_failover else agent_name,
-                    "model_used": model_name,
-                    "routing_node": model_name,
-                    "analysis_output": parsed.analysis_output,
-                    "initial_cost": parsed.initial_cost,
-                    "optimized_cost": parsed.optimized_cost,
-                    "savings": parsed.total_savings,
-                    "total_savings": parsed.total_savings,
-                    "status": "Success (Failover)" if is_failover else "Success",
-                    "latency_ms": latency_ms,
-                    "deterministic_hits": deterministic_hits,
-                    "static_audit": static_audit,
-                }
+                return _persist_and_build_response(
+                    payload=payload,
+                    agent_name=agent_name,
+                    model_used=model_name,
+                    status_label="Success (Failover)" if is_failover else "Success",
+                    pillar_addressed=f"{agent_name} (Failover Node)" if is_failover else agent_name,
+                    analysis_output=parsed.analysis_output,
+                    initial_cost=parsed.initial_cost,
+                    optimized_cost=parsed.optimized_cost,
+                    total_savings=parsed.total_savings,
+                    static_audit=static_audit,
+                    start_time=start_time,
+                    deterministic_hits=deterministic_hits,
+                )
             except Exception as exc:
                 logger.warning("Model %s failed (%s)", model_name, exc)
                 if not _is_retryable_error(exc):
@@ -265,23 +357,22 @@ def analyze_infra(request: Request, payload: CloudRequest):
         initial_cost=0.0,
     )
     baseline_cost = float(static_audit["deterministic_baseline_cost"])
-    latency_ms = int(round((time.perf_counter() - start_time) * 1000))
     degraded_notice = (
         "### AI Advisory Unavailable — Deterministic Static Audit Only\n\n"
         "The live AI optimization layer is currently unavailable or unconfigured. "
         "Deterministic Python HCL parsing, SKU pricing anchors, and security rule flags are shown above."
     )
-    return {
-        "pillar_addressed": f"{agent_name} (Static Fallback)",
-        "model_used": "static-engine-only",
-        "routing_node": "static-engine-only",
-        "analysis_output": degraded_notice,
-        "initial_cost": baseline_cost,
-        "optimized_cost": baseline_cost,
-        "savings": 0.0,
-        "total_savings": 0.0,
-        "status": "Degraded (Static Only)",
-        "latency_ms": latency_ms,
-        "deterministic_hits": deterministic_hits,
-        "static_audit": static_audit,
-    }
+    return _persist_and_build_response(
+        payload=payload,
+        agent_name=agent_name,
+        model_used="static-engine-only",
+        status_label="Degraded (Static Only)",
+        pillar_addressed=f"{agent_name} (Static Fallback)",
+        analysis_output=degraded_notice,
+        initial_cost=baseline_cost,
+        optimized_cost=baseline_cost,
+        total_savings=0.0,
+        static_audit=static_audit,
+        start_time=start_time,
+        deterministic_hits=deterministic_hits,
+    )

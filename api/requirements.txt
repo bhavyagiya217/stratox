@@ -6,3 +6,5 @@ pydantic
 slowapi
 python-hcl2
 PyYAML
+ijson
+psycopg[binary]

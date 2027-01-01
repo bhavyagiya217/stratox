@@ -103,6 +103,8 @@ def _scan_terraform_tree(
     all_findings: list[dict[str, str]] = []
     seen_findings: set[tuple[str, str, str, str]] = set()
     regions_seen: dict[str, float] = {}
+    pricing_sources: set[str] = set()
+    pricing_as_of_values: list[str] = []
 
     for _, rel_path, content in file_contents:
         hcl_data = parse_terraform_hcl(content, default_region=repo_default_region)
@@ -118,6 +120,10 @@ def _scan_terraform_tree(
             region_name = str(file_audit.get("region", "us-east-1"))
             region_mult = float(file_audit.get("region_multiplier", 1.0) or 1.0)
             regions_seen[region_name] = region_mult
+            if file_audit.get("pricing_source"):
+                pricing_sources.add(str(file_audit["pricing_source"]))
+            if file_audit.get("pricing_as_of"):
+                pricing_as_of_values.append(str(file_audit["pricing_as_of"]))
 
         for resource in file_audit["parsed_resources"]:
             resource_key = f"{rel_path}::{resource['type']}.{resource['name']}"
@@ -143,6 +149,16 @@ def _scan_terraform_tree(
         fallback_region, fallback_mult = get_region_multiplier(repo_default_region)
         regions_seen[fallback_region] = fallback_mult
 
+    if not pricing_sources:
+        pricing_source = "illustrative-baseline"
+    elif pricing_sources == {"aws-price-list-snapshot"}:
+        pricing_source = "aws-price-list-snapshot"
+    elif pricing_sources == {"illustrative-baseline"}:
+        pricing_source = "illustrative-baseline"
+    else:
+        pricing_source = "mixed-snapshot-and-baseline"
+
+    pricing_as_of = pricing_as_of_values[0] if pricing_as_of_values else None
     total_cost = round(sum(float(item.get("monthly_cost", 0.0)) for item in all_resources), 2)
     return {
         "files_scanned": len(tf_files),
@@ -150,6 +166,8 @@ def _scan_terraform_tree(
         "findings": all_findings,
         "total_cost": total_cost,
         "regions_seen": regions_seen,
+        "pricing_source": pricing_source,
+        "pricing_as_of": pricing_as_of,
     }
 
 
@@ -162,7 +180,19 @@ def _format_signed_usd(amount: float) -> str:
     return "$0.00"
 
 
-def _format_region_basis(regions_seen: dict[str, float]) -> str:
+def _format_region_basis(
+    regions_seen: dict[str, float],
+    pricing_source: str = "illustrative-baseline",
+    pricing_as_of: str | None = None,
+) -> str:
+    if pricing_source == "aws-price-list-snapshot":
+        parts = [f"`{region}`" for region in regions_seen]
+        as_of_text = f" as of `{pricing_as_of}`" if pricing_as_of else ""
+        return f"{', '.join(parts)} (AWS Price List bulk snapshot{as_of_text})"
+    if pricing_source == "mixed-snapshot-and-baseline":
+        parts = [f"`{region}` (`×{mult:.2f}` fallback)" for region, mult in regions_seen.items()]
+        as_of_text = f" as of `{pricing_as_of}`" if pricing_as_of else ""
+        return f"{', '.join(parts)} (mixed AWS snapshot{as_of_text} + illustrative `us-east-1` baseline)"
     parts = [f"`{region}` (`×{mult:.2f}`)" for region, mult in regions_seen.items()]
     return (
         f"{', '.join(parts)} "
@@ -290,6 +320,10 @@ def run_static_audit(
     budget_line = f"${effective_budget:.2f}/mo" if effective_budget is not None else "Unset"
     severities_line = ", ".join(block_severities) if block_severities else "None"
 
+    pricing_source = str(head_scan.get("pricing_source", "illustrative-baseline"))
+    pricing_as_of = head_scan.get("pricing_as_of")
+    as_of_line = f" (as of `{pricing_as_of}`)" if pricing_as_of else ""
+
     lines = [
         "<!-- stratox-pr-audit -->",
         status_header,
@@ -298,7 +332,8 @@ def run_static_audit(
         f"- **Active Policy:** `{policy_label}` (`block_on_severities`: `{severities_line}`)",
         f"- **Deterministic Baseline Cost:** ${total_baseline_cost:.2f}/mo",
         f"- **Monthly Budget Cap:** {budget_line}",
-        f"- **Pricing Basis:** {_format_region_basis(head_scan['regions_seen'])}",
+        f"- **Pricing Source:** `{pricing_source}`{as_of_line}",
+        f"- **Pricing Basis:** {_format_region_basis(head_scan['regions_seen'], pricing_source=pricing_source, pricing_as_of=pricing_as_of)}",
     ]
 
     if base_scan is not None:

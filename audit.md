@@ -1,9 +1,9 @@
 ﻿# Stratox — Engineering Architecture, Security & Verification Matrix
 
 ## 1. System Architecture
-Stratox pairs a deterministic Python Terraform static analyzer and Policy-as-Code engine (`api/engine.py`, `api/cli.py`, `.stratox.yml`) with optional Google Gemini structured advisory (`api/main.py`) and a Next.js 14 dashboard (`app/page.tsx`).
+Stratox pairs a deterministic Python Terraform static analyzer, region-aware SKU/storage cost engine, and Policy-as-Code evaluator (`api/engine.py`, `api/cli.py`, `.stratox.yml`) with optional Google Gemini structured advisory (`api/main.py`) and a Next.js 14 dashboard (`app/page.tsx`).
 
-Deterministic resource parsing (`python-hcl2`), `us-east-1` 730-hour On-Demand SKU pricing anchors, security regex/AST checks, and budget policy evaluations execute synchronously in Python with zero LLM calls, ensuring consistent `static_audit` verdicts both in the web UI and in GitHub Pull Request CI gates.
+Deterministic resource parsing (`python-hcl2`), `us-east-1` 730-hour On-Demand SKU/storage baselines with illustrative `REGION_PRICE_MULTIPLIERS`, AST security checks, budget/policy gates, and Base vs. Head PR cost deltas execute synchronously in Python with zero LLM calls, ensuring consistent `static_audit` verdicts both in the web UI and in GitHub Pull Request CI gates.
 
 ---
 
@@ -11,10 +11,10 @@ Deterministic resource parsing (`python-hcl2`), `us-east-1` 730-hour On-Demand S
 
 | Capability | Source | Deterministic Checks & Outputs |
 |:---|:---|:---|
-| HCL AST & Pricing | `api/engine.py` | `parse_terraform_hcl` extracts resource types, SKUs (`t3.medium` `$30.37/mo`, `m5.large` `$70.08/mo`, `m5.2xlarge` `$280.32/mo`, `db.r5.large` `$182.50/mo`, `gp2`/`gp3`, EIPs, NAT GW, EKS/GKE/AKS), `SKU` vs `Config` labels, lowercased resource `tags`, and `provider "aws"` `region` values. |
-| Static Security Rules | `api/engine.py` | Detects `0.0.0.0/0`, exposed SSH/RDP (`22`/`3389`), potential AWS Access Keys (`AKIA...`), `public-read` S3 / disabled Public Access Block, and `publicly_accessible = true` / `storage_encrypted = false` RDS flags. |
+| HCL AST & Pricing | `api/engine.py` | `parse_terraform_hcl` extracts resource types, compute/RDS SKUs (`t3.medium` `$30.37/mo`, `m5.large` `$70.08/mo`, `m5.2xlarge` `$280.32/mo`, `db.t3.micro` `$12.41/mo`, `db.t3.medium` `$49.64/mo`, `db.r5.large` `$182.50/mo`, `db.r5.12xlarge` `$4,380.00/mo`, `multi_az = true` 2x multiplier, `allocated_storage` `gp2`/`gp3`), `aws_ebs_volume` (`gp2` `$0.10/GB-mo` / `gp3` `$0.08/GB-mo` with `$0.00` fallback on dynamic/missing `size`), `aws_nat_gateway` (`$32.85/mo` = `$0.045/hr × 730h`), `aws_eip`, EKS/GKE/AKS control planes, `SKU` vs `Config` labels, lowercased `tags`, and `provider "aws"` `region` settings (`REGION_PRICE_MULTIPLIERS`). |
+| Static Security Rules | `api/engine.py` | AST & regex detection for `aws_security_group` `ingress` rules opening `0.0.0.0/0` / `::/0` (`HIGH · Open Security Group` on ports/ranges covering `22`, `3389`, `3306`, `5432`; `MEDIUM` on other open ports without duplicate flag spam), hardcoded AWS Access Keys (`AKIA...`), `public-read` S3 / disabled Public Access Block, and `publicly_accessible = true` / explicit `storage_encrypted = false` RDS flags. |
 | Repo Policy-as-Code | `.stratox.yml` | Configures `budget.monthly_limit_usd` (`200.0`), `security.block_on_severities` (`HIGH`, `CRITICAL`), `rules.blocked_instance_types` (`HIGH`), `rules.allowed_regions` (`HIGH`), and `rules.required_tags` (`MEDIUM`). |
-| PR Audit Bot | `api/cli.py` + `.github/workflows/stratox-pr-audit.yml` | Scans `.tf` files on `pull_request` (`**.tf`, `.stratox.yml`, workflow changes), upserts a single `<!-- stratox-pr-audit -->` comment via `actions/github-script@v9`, and exits `1` on budget overrun or blocking severities. |
+| PR Audit Bot & Cost Delta | `api/cli.py` + `.github/workflows/stratox-pr-audit.yml` | Checks out PR head (`.`) and base (`.stratox-base`, excluded from `.gitignore` and head scans), runs `api.cli --path . --base-path .stratox-base --config .stratox.yml`, upserts one `<!-- stratox-pr-audit -->` comment with **PR Cost Delta** (`ADDED`/`MODIFIED`/`REMOVED`) via `actions/github-script@v9`, and exits `1` on Head budget overrun or blocking severities. |
 
 ---
 
@@ -31,18 +31,20 @@ Deterministic resource parsing (`python-hcl2`), `us-east-1` 730-hour On-Demand S
 
 ## 4. Verification Record
 
-- **Backend & Policy Unit Tests (`python -m pytest -v`):** **16 passed** (`tests/test_api.py`), covering healthcheck (`{"status": "ok"}`), `422` input validation, cost clamping, regex/AST security rules, SKU pricing anchors, `parse_terraform_hcl`, `latency_ms` / `deterministic_hits`, `budget_limit` `PASS`/`EXCEEDED`/`422`, graceful static-only degradation, CLI blocked/passing runs, blocked instance types, disallowed AWS regions, `MEDIUM` vs blocking required-tag rules, `--budget` override precedence, and malformed YAML rejection.
-- **Frontend Checks:** `npm run lint` (`✔ No ESLint warnings or errors`) and `npm run build` (`next build` static export clean).
+- **Backend, AST & Delta Unit Tests (`python -m pytest -v`):** **22 passed** (`tests/test_api.py`), covering healthcheck, `422` validation, cost clamping, regex/AST security rules, SKU pricing anchors, `parse_terraform_hcl`, `latency_ms`/`deterministic_hits`, `budget_limit` `PASS`/`EXCEEDED`/`422`, graceful static-only degradation, CLI pass/block/override runs, Policy-as-Code rules, RDS Multi-AZ/security flags, EBS `gp2`/`gp3` + `${var.*}` size handling, NAT Gateway constants, `aws_security_group` range checks, `REGION_PRICE_MULTIPLIERS`, and `--base-path` delta diff + `.stratox-base` exclusion.
+- **Frontend Checks:** `npm run lint` (`✔ No ESLint warnings or errors`) and `npm run build` (`next build` static production build clean).
 - **PR #2 GitHub Actions Evidence (`https://github.com/bhavyagiya217/stratox/pull/2`):**
   - Run `53151887679` (`50fab7e`): Blocked (`failure` in `17s`) with `$280.32/mo` vs `$200.00/mo` and `HIGH · S3 Public Read`.
   - Run `53152474192` (`ed92ae3`): Passed (`success` in `17s`) after remediating to `t3.medium` and `acl = "private"`, editing comment `8283197627` in-place to `✅ PASS` (`$30.37/mo`).
+- **PR #3 GitHub Actions Evidence (`https://github.com/bhavyagiya217/stratox/pull/3`):**
+  - Run `53164324642` (`d23662a`, merged at `346ea63`): Executed `.stratox.yml` Policy-as-Code gate live (`success` in `14s`, comment `8285273143` showing `✅ PASS`, `$30.37/mo` vs `$200.00/mo`).
 - **Live Production Verification (`https://stratox-psi.vercel.app/` & `https://stratox.onrender.com/`):** Verified `Static Engine Audit (Deterministic Python)` rendering `BUDGET EXCEEDED`, `aws_instance.web` (`SKU: m5.2xlarge`, `$280.32/mo`), `aws_s3_bucket.data` (`Config: public-read`, `$0.00/mo`), `HIGH · S3 Public Read`, `gemini-3.5-flash-lite` (`4.0s · 4 hits`), and `0` console/CORS/hydration errors.
 
 ---
 
 ## 5. Known Limitations
 
-- **Static Reference Pricing Table:** Uses a curated `us-east-1` 730-hour On-Demand SKU table rather than live AWS Price List, GCP Cloud Billing, or Azure Retail Prices API synchronization.
-- **Client-Side Persistence Only:** Scan history and cumulative totals live in browser `localStorage` (up to 10 scans) with no multi-tenant user authentication or server-side Postgres storage yet.
+- **Illustrative Reference Pricing (No Live Cloud Billing API Sync):** Uses curated `us-east-1` 730-hour On-Demand SKU/storage baselines and approximate `REGION_PRICE_MULTIPLIERS` rather than live AWS Price List, GCP Cloud Billing, or Azure Retail Prices API synchronization. Data-transfer charges (`$0.045/GB` on NAT Gateways, cross-AZ/egress fees) and Enterprise Discounts / EDP are excluded.
+- **Static HCL AST Scope:** Evaluates static `.tf` HCL blocks (`python-hcl2`) without executing `terraform plan`, evaluating remote `.tfstate`, or resolving `tfvars` / external modules; dynamic variable expressions (e.g., `size = var.ebs_size`) safely fall back to `$0.00/mo` with a `Config:` notice rather than guessing.
+- **Client-Side Persistence Only:** Scan history and cumulative totals live in browser `localStorage` (up to 10 scans) with no multi-tenant authentication or server-side Postgres storage yet.
 - **Render Free-Tier Cold Starts:** Initial requests after Render idles incur a ~50s container spin-up before dropping to ~1–4s warm latency.
-- **Repository-Wide CLI Totals:** `api/cli.py` sums baseline monthly costs across all `.tf` files under `--path` rather than computing a base-vs-head PR cost delta.

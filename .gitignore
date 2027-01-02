@@ -32,3 +32,8 @@ Thumbs.db
 
 # Stratox CI base checkout
 .stratox-base/
+
+# Local SQLite database files
+api/data/*.db
+api/data/*.db-*
+api/data/*.sqlite3

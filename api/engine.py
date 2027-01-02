@@ -1,10 +1,18 @@
 from copy import deepcopy
+import json
+import logging
+import os
 from pathlib import Path
 import re
 from typing import Any, Optional
 
 import hcl2
 import yaml
+
+logger = logging.getLogger("stratox.engine")
+
+DEFAULT_PRICING_SNAPSHOT_PATH = Path(__file__).resolve().parent.parent / "data" / "aws_pricing_snapshot.json"
+_SNAPSHOT_CACHE: dict[str, Any] = {"key": None, "mtime": None, "data": None}
 
 DEFAULT_POLICY: dict[str, Any] = {
     "version": 1,
@@ -77,6 +85,7 @@ SKU_MONTHLY_COSTS: dict[str, float] = {
     "t3.medium": 30.37,
     "m5.large": 70.08,
     "m5.2xlarge": 280.32,
+    "m5.24xlarge": 3363.84,
     "db.t3.micro": 12.41,
     "db.t3.medium": 49.64,
     "db.r5.large": 182.50,
@@ -275,6 +284,44 @@ def _to_optional_bool(value: Any) -> Optional[bool]:
         if low == "false":
             return False
     return None
+
+
+def reset_pricing_snapshot_cache() -> None:
+    """Clear the cached AWS pricing snapshot payload (mainly for tests)."""
+    _SNAPSHOT_CACHE["key"] = None
+    _SNAPSHOT_CACHE["mtime"] = None
+    _SNAPSHOT_CACHE["data"] = None
+
+
+def get_pricing_snapshot() -> Optional[dict[str, Any]]:
+    """Lazily load and cache the AWS Price List snapshot JSON when present."""
+    env_override = os.getenv("STRATOX_PRICING_SNAPSHOT_PATH")
+    if env_override is not None:
+        trimmed = env_override.strip()
+        if not trimmed:
+            return None
+        snapshot_path = Path(trimmed)
+    else:
+        snapshot_path = DEFAULT_PRICING_SNAPSHOT_PATH
+
+    if not snapshot_path.is_file():
+        return None
+
+    try:
+        resolved = str(snapshot_path.resolve())
+        mtime = snapshot_path.stat().st_mtime
+        if _SNAPSHOT_CACHE["key"] == resolved and _SNAPSHOT_CACHE["mtime"] == mtime:
+            return _SNAPSHOT_CACHE["data"]
+        loaded = json.loads(snapshot_path.read_text(encoding="utf-8"))
+        if not isinstance(loaded, dict) or not isinstance(loaded.get("regions"), dict):
+            return None
+        _SNAPSHOT_CACHE["key"] = resolved
+        _SNAPSHOT_CACHE["mtime"] = mtime
+        _SNAPSHOT_CACHE["data"] = loaded
+        return loaded
+    except Exception as exc:
+        logger.warning("Unable to load AWS pricing snapshot (%s); using baseline fallback.", exc)
+        return None
 
 
 def get_region_multiplier(region: Optional[str]) -> tuple[str, float]:
@@ -558,7 +605,13 @@ def _resolve_resource_pricing(
     rtype: str,
     flat_attrs: dict[str, Any],
     region_multiplier: float = 1.0,
-) -> tuple[str, str, float]:
+    snapshot_region: Optional[dict[str, Any]] = None,
+) -> tuple[str, str, float, str]:
+    snap_ec2 = snapshot_region.get("ec2", {}) if isinstance(snapshot_region, dict) else {}
+    snap_rds = snapshot_region.get("rds", {}) if isinstance(snapshot_region, dict) else {}
+    snap_ebs = snapshot_region.get("ebs_per_gb", {}) if isinstance(snapshot_region, dict) else {}
+    snap_nat_hr = snapshot_region.get("nat_gateway_hourly") if isinstance(snapshot_region, dict) else None
+
     if rtype == "aws_db_instance":
         raw_class = _unwrap_scalar(flat_attrs.get("instance_class"))
         has_concrete_class = (
@@ -568,7 +621,17 @@ def _resolve_resource_pricing(
         )
         sku = raw_class.strip() if has_concrete_class else "db-instance (variable/unset)"
         label = "SKU" if has_concrete_class else "Config"
-        compute_cost = SKU_MONTHLY_COSTS.get(sku.lower(), 0.0) if has_concrete_class else 0.0
+
+        origins: set[str] = set()
+        compute_cost = 0.0
+        if has_concrete_class:
+            sku_key = sku.lower()
+            if sku_key in snap_rds and snap_rds[sku_key] is not None:
+                compute_cost = float(snap_rds[sku_key])
+                origins.add("snapshot")
+            elif sku_key in SKU_MONTHLY_COSTS:
+                compute_cost = SKU_MONTHLY_COSTS[sku_key] * region_multiplier
+                origins.add("baseline")
 
         raw_stype = _unwrap_scalar(flat_attrs.get("storage_type"))
         stype = (
@@ -577,16 +640,28 @@ def _resolve_resource_pricing(
             else "gp2"
         )
         allocated_gb = _to_optional_float(flat_attrs.get("allocated_storage"))
-        storage_cost = (
-            max(0.0, allocated_gb) * STORAGE_GB_MONTHLY_COSTS.get(stype, 0.0)
-            if allocated_gb is not None
-            else 0.0
-        )
+        storage_cost = 0.0
+        if allocated_gb is not None and allocated_gb > 0:
+            if stype in snap_ebs and snap_ebs[stype] is not None:
+                storage_cost = allocated_gb * float(snap_ebs[stype])
+                origins.add("snapshot")
+            elif stype in STORAGE_GB_MONTHLY_COSTS:
+                storage_cost = allocated_gb * STORAGE_GB_MONTHLY_COSTS[stype] * region_multiplier
+                origins.add("baseline")
 
-        total_base = compute_cost + storage_cost
+        total_cost = compute_cost + storage_cost
         if _to_optional_bool(flat_attrs.get("multi_az")) is True:
-            total_base *= 2.0
-        return sku, label, round(total_base * region_multiplier, 2)
+            total_cost *= 2.0
+
+        if not origins:
+            origin = "unpriced"
+        elif origins == {"snapshot"}:
+            origin = "snapshot"
+        elif origins == {"baseline"}:
+            origin = "baseline"
+        else:
+            origin = "mixed"
+        return sku, label, round(total_cost, 2), origin
 
     if rtype == "aws_ebs_volume":
         raw_type = _unwrap_scalar(flat_attrs.get("type") or flat_attrs.get("volume_type"))
@@ -597,44 +672,109 @@ def _resolve_resource_pricing(
         )
         size_gb = _to_optional_float(flat_attrs.get("size"))
         if size_gb is None:
-            return f"{vol_type} (size unset/variable)", "Config", 0.0
+            return f"{vol_type} (size unset/variable)", "Config", 0.0, "unpriced"
         gb_display = int(size_gb) if size_gb.is_integer() else round(size_gb, 2)
-        rate = STORAGE_GB_MONTHLY_COSTS.get(vol_type, 0.0)
-        return (
-            f"{vol_type} ({gb_display} GB)",
-            "Config",
-            round(max(0.0, size_gb) * rate * region_multiplier, 2),
-        )
+        if vol_type in snap_ebs and snap_ebs[vol_type] is not None:
+            rate = float(snap_ebs[vol_type])
+            return f"{vol_type} ({gb_display} GB)", "Config", round(max(0.0, size_gb) * rate, 2), "snapshot"
+        if vol_type in STORAGE_GB_MONTHLY_COSTS:
+            rate = STORAGE_GB_MONTHLY_COSTS[vol_type]
+            return (
+                f"{vol_type} ({gb_display} GB)",
+                "Config",
+                round(max(0.0, size_gb) * rate * region_multiplier, 2),
+                "baseline",
+            )
+        return f"{vol_type} ({gb_display} GB)", "Config", 0.0, "unpriced"
 
     if rtype == "aws_security_group":
         ingress_count = int(flat_attrs.get("_ingress_rule_count", 0) or 0)
-        return f"{ingress_count} ingress rule(s)", "Config", 0.0
+        return f"{ingress_count} ingress rule(s)", "Config", 0.0, "unpriced"
 
     for key in ("instance_type", "instance_class", "machine_type", "vm_size", "node_type"):
         raw_sku = _unwrap_scalar(flat_attrs.get(key))
         if isinstance(raw_sku, str) and raw_sku.strip() and not _is_hcl_expression(raw_sku):
             sku = raw_sku.strip()
-            cost = SKU_MONTHLY_COSTS.get(sku.lower(), 0.0)
-            return sku, "SKU", round(cost * region_multiplier, 2)
+            sku_key = sku.lower()
+            if sku_key in snap_ec2 and snap_ec2[sku_key] is not None:
+                return sku, "SKU", round(float(snap_ec2[sku_key]), 2), "snapshot"
+            if sku_key in snap_rds and snap_rds[sku_key] is not None:
+                return sku, "SKU", round(float(snap_rds[sku_key]), 2), "snapshot"
+            if sku_key in SKU_MONTHLY_COSTS:
+                return sku, "SKU", round(SKU_MONTHLY_COSTS[sku_key] * region_multiplier, 2), "baseline"
+            return sku, "SKU", 0.0, "unpriced"
+
+    if rtype == "aws_nat_gateway":
+        if snap_nat_hr is not None:
+            return "nat-gateway", "SKU", round(float(snap_nat_hr) * HOURS_PER_MONTH, 2), "snapshot"
+        return "nat-gateway", "SKU", round(NAT_GATEWAY_MONTHLY_USD * region_multiplier, 2), "baseline"
 
     if rtype in RESOURCE_TYPE_MONTHLY_COSTS:
         sku, cost = RESOURCE_TYPE_MONTHLY_COSTS[rtype]
-        return sku, "SKU", round(cost * region_multiplier, 2)
+        origin = "baseline" if cost > 0 else "unpriced"
+        return sku, "SKU", round(cost * region_multiplier, 2), origin
 
     vol_type_raw = _unwrap_scalar(flat_attrs.get("volume_type") or flat_attrs.get("type"))
     if isinstance(vol_type_raw, str) and vol_type_raw.lower() in STORAGE_GB_MONTHLY_COSTS:
         sku = vol_type_raw.lower()
         gb = _to_optional_float(flat_attrs.get("size") or flat_attrs.get("allocated_storage"))
         if gb is None:
-            return f"{sku} (size unset/variable)", "Config", 0.0
+            return f"{sku} (size unset/variable)", "Config", 0.0, "unpriced"
         gb_display = int(gb) if gb.is_integer() else round(gb, 2)
-        return f"{sku} ({gb_display} GB)", "Config", round(max(0.0, gb) * STORAGE_GB_MONTHLY_COSTS[sku] * region_multiplier, 2)
+        if sku in snap_ebs and snap_ebs[sku] is not None:
+            return f"{sku} ({gb_display} GB)", "Config", round(max(0.0, gb) * float(snap_ebs[sku]), 2), "snapshot"
+        return (
+            f"{sku} ({gb_display} GB)",
+            "Config",
+            round(max(0.0, gb) * STORAGE_GB_MONTHLY_COSTS[sku] * region_multiplier, 2),
+            "baseline",
+        )
 
     if rtype == "aws_s3_bucket":
         acl = _unwrap_scalar(flat_attrs.get("acl"))
-        return (str(acl) if acl else "s3-standard"), "Config", 0.0
+        return (str(acl) if acl else "s3-standard"), "Config", 0.0, "unpriced"
 
-    return "standard", "Config", 0.0
+    return "standard", "Config", 0.0, "unpriced"
+
+
+def _summarize_pricing_provenance(
+    origins: list[str],
+    active_region: str,
+    region_multiplier: float,
+    snapshot: Optional[dict[str, Any]],
+) -> tuple[str, Optional[str], str]:
+    snapshot_as_of = snapshot.get("generated_at") if isinstance(snapshot, dict) else None
+    has_region_in_snapshot = (
+        isinstance(snapshot, dict)
+        and isinstance(snapshot.get("regions"), dict)
+        and active_region in snapshot["regions"]
+    )
+    active_origins = {o for o in origins if o != "unpriced"}
+
+    if "mixed" in active_origins or ("snapshot" in active_origins and "baseline" in active_origins):
+        source = "mixed-snapshot-and-baseline"
+        as_of = snapshot_as_of
+        basis = (
+            f"Mixed AWS Price List snapshot (as of {as_of}) + illustrative baseline "
+            f"({active_region} x{region_multiplier:.2f})"
+        )
+    elif active_origins == {"snapshot"}:
+        source = "aws-price-list-snapshot"
+        as_of = snapshot_as_of
+        basis = f"AWS Price List bulk snapshot (as of {as_of}) for {active_region}"
+    elif active_origins == {"baseline"} or not has_region_in_snapshot:
+        source = "illustrative-baseline"
+        as_of = None
+        basis = (
+            f"Illustrative baseline multipliers relative to us-east-1 "
+            f"(active: {active_region} x{region_multiplier:.2f}; not live AWS Price List API quotes)"
+        )
+    else:
+        # Unpriced resources only, inside a snapshot-covered region
+        source = "aws-price-list-snapshot"
+        as_of = snapshot_as_of
+        basis = f"AWS Price List bulk snapshot (as of {as_of}) for {active_region}"
+    return source, as_of, basis
 
 
 def parse_terraform_hcl(prompt: str, default_region: Optional[str] = None) -> dict[str, Any]:
@@ -670,6 +810,12 @@ def parse_terraform_hcl(prompt: str, default_region: Optional[str] = None) -> di
     deduped_regions = _dedupe(regions)
     active_region_source = deduped_regions[0] if deduped_regions else default_region
     active_region, region_multiplier = get_region_multiplier(active_region_source)
+    snapshot = get_pricing_snapshot()
+    snapshot_region = (
+        snapshot.get("regions", {}).get(active_region)
+        if isinstance(snapshot, dict)
+        else None
+    )
 
     resources: list[dict[str, Any]] = []
     parsed_resources: list[dict[str, Any]] = []
@@ -678,6 +824,7 @@ def parse_terraform_hcl(prompt: str, default_region: Optional[str] = None) -> di
     storage_types: list[str] = []
     risky_attributes: list[str] = []
     structured_flags: list[dict[str, str]] = []
+    price_origins: list[str] = []
 
     raw_resources = ast.get("resource", [])
     if isinstance(raw_resources, list):
@@ -707,11 +854,13 @@ def parse_terraform_hcl(prompt: str, default_region: Optional[str] = None) -> di
                             is_security_group=(rtype == "aws_security_group"),
                         )
                         deduped_tags = _dedupe(resource_tags)
-                        sku, label, monthly_cost = _resolve_resource_pricing(
+                        sku, label, monthly_cost, price_origin = _resolve_resource_pricing(
                             rtype,
                             flat_attrs,
                             region_multiplier=region_multiplier,
+                            snapshot_region=snapshot_region,
                         )
+                        price_origins.append(price_origin)
                         resource_types.append(rtype)
                         resources.append({
                             "type": rtype,
@@ -729,10 +878,18 @@ def parse_terraform_hcl(prompt: str, default_region: Optional[str] = None) -> di
                             "tags": deduped_tags,
                             "region": active_region,
                             "region_multiplier": region_multiplier,
+                            "pricing_source": price_origin,
                         })
 
     if not resources and not deduped_regions:
         return {}
+
+    pricing_source, pricing_as_of, pricing_basis = _summarize_pricing_provenance(
+        price_origins,
+        active_region,
+        region_multiplier,
+        snapshot,
+    )
 
     return {
         "resources": resources,
@@ -743,6 +900,10 @@ def parse_terraform_hcl(prompt: str, default_region: Optional[str] = None) -> di
         "regions": deduped_regions,
         "active_region": active_region,
         "region_multiplier": region_multiplier,
+        "pricing_source": pricing_source,
+        "pricing_as_of": pricing_as_of,
+        "pricing_basis": pricing_basis,
+        "price_origins": price_origins,
         "risky_attributes": _dedupe(risky_attributes),
         "structured_flags": structured_flags,
     }
@@ -998,12 +1159,35 @@ def build_static_audit(
 
     if parsed_resources:
         baseline_cost = round(sum(float(item.get("monthly_cost", 0.0)) for item in parsed_resources), 2)
+        origins = [str(item.get("pricing_source", "unpriced")) for item in parsed_resources]
+        snapshot = get_pricing_snapshot()
+        pricing_source, pricing_as_of, pricing_basis = _summarize_pricing_provenance(
+            origins,
+            active_region,
+            region_multiplier,
+            snapshot,
+        )
     else:
         baseline_cost = round(
             sum(cost for _, cost, pattern, _ in PRICING_ANCHORS if cost > 0 and pattern.search(prompt))
             * region_multiplier,
             2,
         )
+        snapshot = get_pricing_snapshot()
+        if parsed_hcl:
+            pricing_source = parsed_hcl.get("pricing_source", "illustrative-baseline")
+            pricing_as_of = parsed_hcl.get("pricing_as_of")
+            pricing_basis = parsed_hcl.get(
+                "pricing_basis",
+                f"Illustrative baseline multipliers relative to us-east-1 (active: {active_region} x{region_multiplier:.2f}; not live AWS Price List API quotes)",
+            )
+        else:
+            pricing_source = "illustrative-baseline"
+            pricing_as_of = None
+            pricing_basis = (
+                f"Illustrative baseline multipliers relative to us-east-1 "
+                f"(active: {active_region} x{region_multiplier:.2f}; not live AWS Price List API quotes)"
+            )
 
     if budget_limit is None:
         budget_status = "UNSET"
@@ -1018,8 +1202,7 @@ def build_static_audit(
         "budget_status": budget_status,
         "region": active_region,
         "region_multiplier": region_multiplier,
-        "pricing_basis": (
-            f"Illustrative baseline multipliers relative to us-east-1 "
-            f"(active: {active_region} x{region_multiplier:.2f}; not live AWS Price List API quotes)"
-        ),
+        "pricing_source": pricing_source,
+        "pricing_as_of": pricing_as_of,
+        "pricing_basis": pricing_basis,
     }

@@ -1,0 +1,68 @@
+name: Weekly AWS Price List Snapshot Sync
+
+on:
+  schedule:
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  sync-aws-pricing:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+
+      - name: Install backend dependencies
+        run: pip install -r api/requirements.txt
+
+      - name: Sync AWS Price List bulk snapshot
+        run: python scripts/sync_aws_pricing.py --output data/aws_pricing_snapshot.json
+
+      - name: Check for snapshot changes
+        id: diff
+        run: |
+          if git diff --quiet data/aws_pricing_snapshot.json && [ -n "$(git ls-files data/aws_pricing_snapshot.json)" ]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create or update pricing sync PR
+        if: steps.diff.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B bot/aws-pricing-sync
+          git add data/aws_pricing_snapshot.json
+          git commit -m "chore(pricing): sync AWS Price List snapshot"
+          git push --force origin bot/aws-pricing-sync
+
+          PR_BODY=$(cat <<'EOF'
+          ### Automated AWS Price List Snapshot Sync
+          Updates `data/aws_pricing_snapshot.json` via incremental streaming (`ijson`) against AWS's public Price List bulk offers (`us-east-1`, `us-east-2`, `us-west-2`, `ap-south-1`, `eu-west-1`, `eu-west-3`).
+
+          - Reviewed via PR so `Stratox Deterministic IaC PR Audit` runs before merging to `main`.
+          EOF
+          )
+
+          EXISTING_PR=$(gh pr list --head bot/aws-pricing-sync --state open --json number --jq '.[0].number // empty')
+          if [ -n "$EXISTING_PR" ]; then
+            gh pr edit "$EXISTING_PR" --body "$PR_BODY"
+          else
+            gh pr create \
+              --base main \
+              --head bot/aws-pricing-sync \
+              --title "chore(pricing): weekly AWS Price List snapshot sync" \
+              --body "$PR_BODY"
+          fi

@@ -1,0 +1,237 @@
+{
+  "currency": "USD",
+  "generated_at": "2027-01-01T17:06:13Z",
+  "hours_per_month": 730,
+  "regions": {
+    "ap-south-1": {
+      "ebs_per_gb": {
+        "gp2": 0.114,
+        "gp3": 0.0912
+      },
+      "ec2": {
+        "m5.24xlarge": 3539.04,
+        "m5.2xlarge": 294.92,
+        "m5.large": 73.73,
+        "t3.medium": 32.7
+      },
+      "nat_gateway_hourly": 0.056,
+      "rds": {
+        "db.r5.12xlarge": 4730.4,
+        "db.r5.large": 197.1,
+        "db.t3.medium": 71.54,
+        "db.t3.micro": 18.25
+      },
+      "sources": {
+        "ebs_per_gb": {
+          "gp2": "aws-price-list-bulk",
+          "gp3": "aws-price-list-bulk"
+        },
+        "ec2": {
+          "m5.24xlarge": "aws-price-list-bulk",
+          "m5.2xlarge": "aws-price-list-bulk",
+          "m5.large": "aws-price-list-bulk",
+          "t3.medium": "aws-price-list-bulk"
+        },
+        "nat_gateway_hourly": "aws-price-list-bulk",
+        "rds": {
+          "db.r5.12xlarge": "aws-price-list-bulk",
+          "db.r5.large": "aws-price-list-bulk",
+          "db.t3.medium": "aws-price-list-bulk",
+          "db.t3.micro": "aws-price-list-bulk"
+        }
+      }
+    },
+    "eu-west-1": {
+      "ebs_per_gb": {
+        "gp2": 0.11,
+        "gp3": 0.088
+      },
+      "ec2": {
+        "m5.24xlarge": 3749.28,
+        "m5.2xlarge": 312.44,
+        "m5.large": 78.11,
+        "t3.medium": 33.29
+      },
+      "nat_gateway_hourly": 0.048,
+      "rds": {
+        "db.r5.12xlarge": 4642.8,
+        "db.r5.large": 193.45,
+        "db.t3.medium": 52.56,
+        "db.t3.micro": 13.14
+      },
+      "sources": {
+        "ebs_per_gb": {
+          "gp2": "aws-price-list-bulk",
+          "gp3": "aws-price-list-bulk"
+        },
+        "ec2": {
+          "m5.24xlarge": "aws-price-list-bulk",
+          "m5.2xlarge": "aws-price-list-bulk",
+          "m5.large": "aws-price-list-bulk",
+          "t3.medium": "aws-price-list-bulk"
+        },
+        "nat_gateway_hourly": "aws-price-list-bulk",
+        "rds": {
+          "db.r5.12xlarge": "aws-price-list-bulk",
+          "db.r5.large": "aws-price-list-bulk",
+          "db.t3.medium": "aws-price-list-bulk",
+          "db.t3.micro": "aws-price-list-bulk"
+        }
+      }
+    },
+    "eu-west-3": {
+      "ebs_per_gb": {
+        "gp2": 0.116,
+        "gp3": 0.0928
+      },
+      "ec2": {
+        "m5.24xlarge": 3924.48,
+        "m5.2xlarge": 327.04,
+        "m5.large": 81.76,
+        "t3.medium": 34.46
+      },
+      "nat_gateway_hourly": 0.05,
+      "rds": {
+        "db.r5.12xlarge": 4905.6,
+        "db.r5.large": 204.4,
+        "db.t3.medium": 55.48,
+        "db.t3.micro": 13.87
+      },
+      "sources": {
+        "ebs_per_gb": {
+          "gp2": "aws-price-list-bulk",
+          "gp3": "aws-price-list-bulk"
+        },
+        "ec2": {
+          "m5.24xlarge": "aws-price-list-bulk",
+          "m5.2xlarge": "aws-price-list-bulk",
+          "m5.large": "aws-price-list-bulk",
+          "t3.medium": "aws-price-list-bulk"
+        },
+        "nat_gateway_hourly": "aws-price-list-bulk",
+        "rds": {
+          "db.r5.12xlarge": "aws-price-list-bulk",
+          "db.r5.large": "aws-price-list-bulk",
+          "db.t3.medium": "aws-price-list-bulk",
+          "db.t3.micro": "aws-price-list-bulk"
+        }
+      }
+    },
+    "us-east-1": {
+      "ebs_per_gb": {
+        "gp2": 0.1,
+        "gp3": 0.08
+      },
+      "ec2": {
+        "m5.24xlarge": 3363.84,
+        "m5.2xlarge": 280.32,
+        "m5.large": 70.08,
+        "t3.medium": 30.37
+      },
+      "nat_gateway_hourly": 0.045,
+      "rds": {
+        "db.r5.12xlarge": 4204.8,
+        "db.r5.large": 175.2,
+        "db.t3.medium": 49.64,
+        "db.t3.micro": 12.41
+      },
+      "sources": {
+        "ebs_per_gb": {
+          "gp2": "aws-price-list-bulk",
+          "gp3": "aws-price-list-bulk"
+        },
+        "ec2": {
+          "m5.24xlarge": "aws-price-list-bulk",
+          "m5.2xlarge": "aws-price-list-bulk",
+          "m5.large": "aws-price-list-bulk",
+          "t3.medium": "aws-price-list-bulk"
+        },
+        "nat_gateway_hourly": "aws-price-list-bulk",
+        "rds": {
+          "db.r5.12xlarge": "aws-price-list-bulk",
+          "db.r5.large": "aws-price-list-bulk",
+          "db.t3.medium": "aws-price-list-bulk",
+          "db.t3.micro": "aws-price-list-bulk"
+        }
+      }
+    },
+    "us-east-2": {
+      "ebs_per_gb": {
+        "gp2": 0.1,
+        "gp3": 0.08
+      },
+      "ec2": {
+        "m5.24xlarge": 3363.84,
+        "m5.2xlarge": 280.32,
+        "m5.large": 70.08,
+        "t3.medium": 30.37
+      },
+      "nat_gateway_hourly": 0.045,
+      "rds": {
+        "db.r5.12xlarge": 4204.8,
+        "db.r5.large": 175.2,
+        "db.t3.medium": 49.64,
+        "db.t3.micro": 12.41
+      },
+      "sources": {
+        "ebs_per_gb": {
+          "gp2": "aws-price-list-bulk",
+          "gp3": "aws-price-list-bulk"
+        },
+        "ec2": {
+          "m5.24xlarge": "aws-price-list-bulk",
+          "m5.2xlarge": "aws-price-list-bulk",
+          "m5.large": "aws-price-list-bulk",
+          "t3.medium": "aws-price-list-bulk"
+        },
+        "nat_gateway_hourly": "aws-price-list-bulk",
+        "rds": {
+          "db.r5.12xlarge": "aws-price-list-bulk",
+          "db.r5.large": "aws-price-list-bulk",
+          "db.t3.medium": "aws-price-list-bulk",
+          "db.t3.micro": "aws-price-list-bulk"
+        }
+      }
+    },
+    "us-west-2": {
+      "ebs_per_gb": {
+        "gp2": 0.1,
+        "gp3": 0.08
+      },
+      "ec2": {
+        "m5.24xlarge": 3363.84,
+        "m5.2xlarge": 280.32,
+        "m5.large": 70.08,
+        "t3.medium": 30.37
+      },
+      "nat_gateway_hourly": 0.045,
+      "rds": {
+        "db.r5.12xlarge": 4204.8,
+        "db.r5.large": 175.2,
+        "db.t3.medium": 49.64,
+        "db.t3.micro": 12.41
+      },
+      "sources": {
+        "ebs_per_gb": {
+          "gp2": "aws-price-list-bulk",
+          "gp3": "aws-price-list-bulk"
+        },
+        "ec2": {
+          "m5.24xlarge": "aws-price-list-bulk",
+          "m5.2xlarge": "aws-price-list-bulk",
+          "m5.large": "aws-price-list-bulk",
+          "t3.medium": "aws-price-list-bulk"
+        },
+        "nat_gateway_hourly": "aws-price-list-bulk",
+        "rds": {
+          "db.r5.12xlarge": "aws-price-list-bulk",
+          "db.r5.large": "aws-price-list-bulk",
+          "db.t3.medium": "aws-price-list-bulk",
+          "db.t3.micro": "aws-price-list-bulk"
+        }
+      }
+    }
+  },
+  "schema_version": 1,
+  "source": "aws-price-list-bulk"
+}

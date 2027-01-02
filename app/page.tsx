@@ -16,12 +16,17 @@ const MAX_HISTORY_ITEMS = 10;
 
 type AnalysisMode = "design" | "iac_scan" | "zombie_hunter" | "multi_cloud" | "security";
 
+type StorageBackend = "postgres" | "sqlite" | "local";
+
 interface ParsedResource {
   type: string;
   name: string;
   sku: string;
   label?: string;
   monthly_cost: number;
+  region?: string;
+  region_multiplier?: number;
+  pricing_source?: string;
 }
 
 interface SecurityFlag {
@@ -35,6 +40,11 @@ interface StaticAudit {
   security_flags: SecurityFlag[];
   deterministic_baseline_cost: number;
   budget_status: "PASS" | "EXCEEDED" | "UNSET";
+  region?: string;
+  region_multiplier?: number;
+  pricing_source?: string;
+  pricing_as_of?: string | null;
+  pricing_basis?: string;
 }
 
 interface AnalysisResult {
@@ -50,6 +60,25 @@ interface AnalysisResult {
   latency_ms?: number;
   deterministic_hits?: number;
   static_audit?: StaticAudit;
+  scan_id?: string | null;
+  persisted?: boolean;
+}
+
+interface PersistedScanRecord {
+  id: string;
+  created_at: string;
+  analysis_mode: AnalysisMode;
+  prompt_preview: string;
+  initial_cost: number;
+  optimized_cost: number;
+  savings: number;
+  model_used?: string;
+  routing_node?: string;
+  status?: string;
+  latency_ms?: number;
+  deterministic_hits?: number;
+  static_audit?: StaticAudit;
+  analysis_output?: string;
 }
 
 interface ScanHistoryEntry {
@@ -73,9 +102,56 @@ const MODE_LABELS: Record<AnalysisMode, string> = {
   security: "Security",
 };
 
+const STORAGE_BADGE_LABELS: Record<StorageBackend, string> = {
+  postgres: "Cloud DB",
+  sqlite: "SQLite",
+  local: "Local Cache",
+};
+
 function formatLatency(ms?: number): string {
   if (typeof ms !== "number" || Number.isNaN(ms) || ms < 0) return "—";
   return ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${ms}ms`;
+}
+
+function formatShortTime(isoTimestamp?: string): string {
+  if (!isoTimestamp) return "";
+  const dt = new Date(isoTimestamp);
+  if (Number.isNaN(dt.getTime())) return "";
+  return dt.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
+function toHistoryEntry(item: PersistedScanRecord): ScanHistoryEntry {
+  const promptText = item.prompt_preview || "";
+  const snippet = promptText.length > 72 ? `${promptText.slice(0, 72)}...` : promptText;
+  const savingsVal = Number(item.savings ?? 0);
+  const initialVal = Number(item.initial_cost ?? 0);
+  const optimizedVal = Number(item.optimized_cost ?? 0);
+  const modelName = item.routing_node || item.model_used || "Primary Node";
+  return {
+    id: item.id,
+    timestamp: formatShortTime(item.created_at),
+    mode: item.analysis_mode || "design",
+    prompt: promptText,
+    promptSnippet: snippet,
+    savings: savingsVal,
+    model_used: modelName,
+    latency_ms: typeof item.latency_ms === "number" ? item.latency_ms : undefined,
+    deterministic_hits: typeof item.deterministic_hits === "number" ? item.deterministic_hits : undefined,
+    result: {
+      pillar_addressed: item.status || MODE_LABELS[item.analysis_mode] || "Stratox Audit",
+      model_used: item.model_used || modelName,
+      routing_node: modelName,
+      analysis_output: item.analysis_output || "",
+      initial_cost: initialVal,
+      optimized_cost: optimizedVal,
+      savings: savingsVal,
+      total_savings: savingsVal,
+      status: item.status || "Success",
+      latency_ms: typeof item.latency_ms === "number" ? item.latency_ms : undefined,
+      deterministic_hits: typeof item.deterministic_hits === "number" ? item.deterministic_hits : undefined,
+      static_audit: item.static_audit,
+    },
+  };
 }
 
 export default function StratoxCommandCenter() {
@@ -87,30 +163,14 @@ export default function StratoxCommandCenter() {
   const [totalMonitoredSpend, setTotalMonitoredSpend] = useState(0);
   const [totalSavings, setTotalSavings] = useState(0);
   const [history, setHistory] = useState<ScanHistoryEntry[]>([]);
+  const [storageBackend, setStorageBackend] = useState<StorageBackend>("local");
+  const [savingPolicy, setSavingPolicy] = useState(false);
+  const [policySaved, setPolicySaved] = useState(false);
   const [loading, setLoading] = useState(false);
   const [copied, setCopied] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  useEffect(() => {
-    try {
-      const raw = window.localStorage.getItem(STORAGE_KEY);
-      if (!raw) return;
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed?.history)) {
-        setHistory(parsed.history.slice(0, MAX_HISTORY_ITEMS));
-      }
-      if (typeof parsed?.totalMonitoredSpend === "number") {
-        setTotalMonitoredSpend(parsed.totalMonitoredSpend);
-      }
-      if (typeof parsed?.totalSavings === "number") {
-        setTotalSavings(parsed.totalSavings);
-      }
-    } catch {
-      // Ignore corrupted localStorage payloads cleanly.
-    }
-  }, []);
-
-  const persistState = (nextHistory: ScanHistoryEntry[], nextSpend: number, nextSavings: number) => {
+  const persistLocalState = (nextHistory: ScanHistoryEntry[], nextSpend: number, nextSavings: number) => {
     try {
       window.localStorage.setItem(
         STORAGE_KEY,
@@ -124,6 +184,75 @@ export default function StratoxCommandCenter() {
       // Ignore storage quota / private-browsing write errors.
     }
   };
+
+  useEffect(() => {
+    let active = true;
+
+    try {
+      const raw = window.localStorage.getItem(STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed?.history)) {
+          setHistory(parsed.history.slice(0, MAX_HISTORY_ITEMS));
+        }
+        if (typeof parsed?.totalMonitoredSpend === "number") {
+          setTotalMonitoredSpend(parsed.totalMonitoredSpend);
+        }
+        if (typeof parsed?.totalSavings === "number") {
+          setTotalSavings(parsed.totalSavings);
+        }
+      }
+    } catch {
+      // Ignore corrupted localStorage payloads cleanly.
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+
+    (async () => {
+      try {
+        const [scansRes, policyRes] = await Promise.allSettled([
+          fetch(`${BACKEND_URL}/scans?limit=${MAX_HISTORY_ITEMS}`, { signal: controller.signal }),
+          fetch(`${BACKEND_URL}/policy`, { signal: controller.signal }),
+        ]);
+
+        if (!active) return;
+
+        if (scansRes.status === "fulfilled" && scansRes.value.ok) {
+          const scansData = await scansRes.value.json();
+          const backendType: StorageBackend =
+            scansData?.backend === "postgres" ? "postgres" : scansData?.backend === "sqlite" ? "sqlite" : "local";
+          setStorageBackend(backendType);
+          if (Array.isArray(scansData?.scans)) {
+            const hydrated = scansData.scans.slice(0, MAX_HISTORY_ITEMS).map(toHistoryEntry);
+            const spend = Number(scansData.total_spend ?? 0);
+            const saved = Number(scansData.total_savings ?? 0);
+            setHistory(hydrated);
+            setTotalMonitoredSpend(spend);
+            setTotalSavings(saved);
+            persistLocalState(hydrated, spend, saved);
+          }
+        }
+
+        if (policyRes.status === "fulfilled" && policyRes.value.ok) {
+          const policyData = await policyRes.value.json();
+          if (typeof policyData?.monthly_budget_usd === "number" && Number.isFinite(policyData.monthly_budget_usd)) {
+            setBudgetLimit(String(policyData.monthly_budget_usd));
+          }
+        }
+      } catch {
+        // Keep localStorage cache intact when backend is unavailable or warming up.
+      } finally {
+        clearTimeout(timer);
+      }
+    })();
+
+    return () => {
+      active = false;
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, []);
 
   const handleModeChange = (mode: AnalysisMode) => {
     setAnalysisMode(mode);
@@ -251,7 +380,30 @@ export default function StratoxCommandCenter() {
       setTotalMonitoredSpend(nextSpend);
       setTotalSavings(nextSavings);
       setHistory(nextHistory);
-      persistState(nextHistory, nextSpend, nextSavings);
+      persistLocalState(nextHistory, nextSpend, nextSavings);
+
+      if (data?.persisted) {
+        try {
+          const syncRes = await fetch(`${BACKEND_URL}/scans?limit=${MAX_HISTORY_ITEMS}`);
+          if (syncRes.ok) {
+            const syncData = await syncRes.json();
+            if (syncData?.backend === "postgres" || syncData?.backend === "sqlite") {
+              setStorageBackend(syncData.backend);
+            }
+            if (Array.isArray(syncData?.scans)) {
+              const syncedHistory = syncData.scans.slice(0, MAX_HISTORY_ITEMS).map(toHistoryEntry);
+              const syncedSpend = Number(syncData.total_spend ?? nextSpend);
+              const syncedSavings = Number(syncData.total_savings ?? nextSavings);
+              setHistory(syncedHistory);
+              setTotalMonitoredSpend(syncedSpend);
+              setTotalSavings(syncedSavings);
+              persistLocalState(syncedHistory, syncedSpend, syncedSavings);
+            }
+          }
+        } catch {
+          // Keep optimistic local state if follow-up refresh fails.
+        }
+      }
     } catch (err: unknown) {
       if (err instanceof Error && err.name === "AbortError") {
         setError("Analysis timed out after 60 seconds. Please shorten your prompt or try again.");
@@ -273,7 +425,7 @@ export default function StratoxCommandCenter() {
     setError(null);
   };
 
-  const handleClearHistory = () => {
+  const handleClearHistory = async () => {
     setHistory([]);
     setTotalMonitoredSpend(0);
     setTotalSavings(0);
@@ -281,6 +433,41 @@ export default function StratoxCommandCenter() {
       window.localStorage.removeItem(STORAGE_KEY);
     } catch {
       // Ignore storage errors.
+    }
+    try {
+      await fetch(`${BACKEND_URL}/scans`, { method: "DELETE" });
+    } catch {
+      // Best-effort server cleanup when backend is reachable.
+    }
+  };
+
+  const parsedBudgetCandidate = budgetLimit.trim() !== "" ? Number(budgetLimit) : Number.NaN;
+  const canSaveBudgetCap = Number.isFinite(parsedBudgetCandidate) && parsedBudgetCandidate >= 0;
+
+  const handleSaveDefaultCap = async () => {
+    if (!canSaveBudgetCap || savingPolicy) return;
+    setSavingPolicy(true);
+    setPolicySaved(false);
+    setError(null);
+    try {
+      const res = await fetch(`${BACKEND_URL}/policy`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ monthly_budget_usd: parsedBudgetCandidate }),
+      });
+      if (!res.ok) {
+        throw new Error(`Unable to save default budget cap (HTTP ${res.status}).`);
+      }
+      const saved = await res.json();
+      if (saved?.backend === "postgres" || saved?.backend === "sqlite") {
+        setStorageBackend(saved.backend);
+      }
+      setPolicySaved(true);
+      setTimeout(() => setPolicySaved(false), 2500);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "Unable to save default budget cap.");
+    } finally {
+      setSavingPolicy(false);
     }
   };
 
@@ -436,11 +623,24 @@ export default function StratoxCommandCenter() {
                     step="any"
                     aria-label="Monthly Budget Cap ($)"
                     value={budgetLimit}
-                    onChange={(e) => setBudgetLimit(e.target.value)}
+                    onChange={(e) => {
+                      setBudgetLimit(e.target.value);
+                      setPolicySaved(false);
+                    }}
                     placeholder="Budget cap ($/mo)"
                     className="w-36 bg-transparent text-[12.5px] font-mono text-[#ededed] placeholder:text-[#52525b] focus:outline-none"
                   />
                 </div>
+                {canSaveBudgetCap && (
+                  <button
+                    type="button"
+                    onClick={handleSaveDefaultCap}
+                    disabled={savingPolicy}
+                    className="text-[12px] font-medium text-[#a1a1aa] hover:text-amber-400 px-2.5 py-2 rounded-lg border border-[#27272a] bg-[#0e0e11] hover:bg-[#27272a]/50 transition-colors disabled:opacity-50"
+                  >
+                    {policySaved ? "Cap Saved" : savingPolicy ? "Saving..." : "Save Default Cap"}
+                  </button>
+                )}
                 <button
                     type="submit"
                     disabled={loading || !prompt.trim()}
@@ -650,12 +850,18 @@ export default function StratoxCommandCenter() {
 
         {history.length > 0 && (
           <section className="border border-[#27272a] bg-[#18181b] rounded-xl overflow-hidden shadow-sm">
-            <div className="bg-[#0e0e11]/50 px-5 py-3 border-b border-[#27272a] flex items-center justify-between">
+            <div className="bg-[#0e0e11]/50 px-5 py-3 border-b border-[#27272a] flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <History className="w-4 h-4 text-amber-500" />
                 <span className="text-[13px] font-semibold text-[#ededed]">Recent Scans</span>
                 <span className="text-[11px] font-mono text-[#71717a] bg-[#0e0e11] border border-[#27272a] px-2 py-0.5 rounded-full">
                   {history.length}
+                </span>
+                <span
+                  title="Active persistence backend"
+                  className="text-[11px] font-mono text-[#a1a1aa] bg-[#0e0e11] border border-[#27272a] px-2 py-0.5 rounded-full"
+                >
+                  {STORAGE_BADGE_LABELS[storageBackend]}
                 </span>
               </div>
               <button
